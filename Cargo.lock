@@ -353,6 +353,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "healer-ir"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "healer-keygate"
 version = "0.1.0"
 dependencies = [
