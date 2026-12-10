@@ -1,0 +1,1485 @@
+============================================================
+FILE: HANDOFF.md
+============================================================
+# HEALER Project Handoff State
+- **Project:** HEALER (Formal Verification, Input Provenance & Severance of Authority-Minting Workflows)
+- **Completed (16/16 workspace tests passing):**
+  - Layer 1 (`healer-keygate`): Parallel P-384 BSGS bounded DLP (positive + negated scalars, PEM/SEC1 CLI) + live PKCS#11 HSM inventory bijection (`SoftHSMv2` verified).
+  - Layer 2 (`healer-ir`): Sorted Product Lattice (`L_EVM x L_PKI x L_Cloud`), `SignableArtifact` persistence/scope IR, and Three-View Parser Equivalence.
+  - Layer 3 (`healer-graph`): Stratified Datalog (`ascent`) Dual-Cut Prover (Control-Flow Cut + multi-hop Input-Provenance Cut + `healer-ir` policy-ceiling checks).
+- **Next Planned Layers:**
+  - Layer 4 (`healer-prover`): Z3 BMC/CHC multi-step prover + `revm` bytecode summaries + sandbox witness replay.
+  - Layer 5 (`healer-sever`): Chance-constrained MaxSAT + single-tx EIP-7702 nonce sweeper.
+  - Layer 6 (`healer-ml`, optional non-decisional sidecar): Pure-Rust `Burn` priority triage classifier + `Candle`/ONNX plain-English incident briefs.
+
+============================================================
+FILE: Cargo.toml
+============================================================
+[workspace]
+resolver = "2"
+members = [
+    "crates/healer-keygate",
+    "crates/healer-ir",
+    "crates/healer-graph",
+]
+
+============================================================
+FILE: crates/healer-keygate/Cargo.toml
+============================================================
+[package]
+name = "healer-keygate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+cryptoki = "0.12.1"
+hex = "0.4.3"
+p384 = "0.14.0"
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+============================================================
+FILE: crates/healer-keygate/src/dlp.rs
+============================================================
+use p384::elliptic_curve::Group;
+use p384::{elliptic_curve::sec1::ToSec1Point, ProjectivePoint, Scalar};
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// Result of a bounded discrete-logarithm check on a public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScalarFinding {
+    /// Private scalar `d` lies in `[1, bound]` such that `d * G == Q`.
+    SmallPositive(u64),
+    /// Private scalar lies at `n - d` (negated small scalar) such that `(-d) * G == Q`.
+    SmallNegated(u64),
+}
+
+/// Extracts the 48-byte X-coordinate of a non-identity P-384 point.
+/// Using only X matches both +P and -P simultaneously.
+#[inline]
+fn x_coord_key(point: &ProjectivePoint) -> Option<[u8; 48]> {
+    if bool::from(point.is_identity()) {
+        return None;
+    }
+    let sec1 = point.to_sec1_point(true);
+    let bytes = sec1.as_bytes();
+    if bytes.len() != 49 {
+        return None;
+    }
+    let mut x = [0u8; 48];
+    x.copy_from_slice(&bytes[1..49]);
+    Some(x)
+}
+
+/// Exact algebraic check ensuring zero false positives.
+#[inline]
+fn verify_candidate(target: &ProjectivePoint, d: u64) -> Option<ScalarFinding> {
+    if d == 0 {
+        return None;
+    }
+    let s = Scalar::from(d);
+    if ProjectivePoint::GENERATOR * s == *target {
+        return Some(ScalarFinding::SmallPositive(d));
+    }
+    if ProjectivePoint::GENERATOR * (-s) == *target {
+        return Some(ScalarFinding::SmallNegated(d));
+    }
+    None
+}
+
+/// Searches for a private scalar `d` in `[1, bound]` or `n - d` using
+/// parallel Baby-Step Giant-Step (O(sqrt(bound)) time and space).
+pub fn search_bounded_p384(target: ProjectivePoint, bound: u64) -> Option<ScalarFinding> {
+    if bound == 0 || bool::from(target.is_identity()) {
+        return None;
+    }
+
+    // m = ceil(sqrt(bound)), minimum 1
+    let m = ((bound as f64).sqrt().ceil() as u64).max(1);
+    let chunk_size: u64 = 128;
+
+    // 1. Build Baby-Step Table in parallel: x_coord(j * G) -> j for j in 1..m
+    let num_baby_chunks = (m.saturating_sub(1) + chunk_size - 1) / chunk_size;
+    let baby_entries: Vec<([u8; 48], u64)> = (0..num_baby_chunks)
+        .into_par_iter()
+        .flat_map_iter(|chunk_idx| {
+            let start_j = 1 + chunk_idx * chunk_size;
+            let end_j = (start_j + chunk_size).min(m);
+            let mut local = Vec::with_capacity((end_j - start_j) as usize);
+            let mut cur = ProjectivePoint::GENERATOR * Scalar::from(start_j);
+            for j in start_j..end_j {
+                if let Some(x) = x_coord_key(&cur) {
+                    local.push((x, j));
+                }
+                cur += ProjectivePoint::GENERATOR;
+            }
+            local
+        })
+        .collect();
+
+    let mut baby_table: HashMap<[u8; 48], u64> = HashMap::with_capacity(baby_entries.len());
+    for (x, j) in baby_entries {
+        baby_table.insert(x, j);
+    }
+
+    // 2. Parallel Giant Steps over i in 0..=max_i, checking both +target and -target
+    let max_i = bound / m;
+    let neg_m_g = -(ProjectivePoint::GENERATOR * Scalar::from(m));
+    let neg_target = -target;
+    let num_giant_chunks = (max_i + 1 + chunk_size - 1) / chunk_size;
+
+    (0..num_giant_chunks).into_par_iter().find_map_any(|chunk_idx| {
+        let start_i = chunk_idx * chunk_size;
+        let end_i = (start_i + chunk_size).min(max_i + 1);
+
+        let offset = ProjectivePoint::GENERATOR * Scalar::from(start_i * m);
+        let mut r_pos = target - offset;
+        let mut r_neg = neg_target - offset;
+
+        for i in start_i..end_i {
+            let base = i * m;
+
+            // Check exact multiples of m (j = 0)
+            if bool::from(r_pos.is_identity()) || bool::from(r_neg.is_identity()) {
+                if let Some(found) = verify_candidate(&target, base) {
+                    return Some(found);
+                }
+            }
+
+            // Check +target and -target against baby-step X-coordinates
+            for r in [&r_pos, &r_neg] {
+                if let Some(x) = x_coord_key(r) {
+                    if let Some(&j) = baby_table.get(&x) {
+                        for cand in [base.saturating_add(j), base.saturating_sub(j)] {
+                            if cand <= bound {
+                                if let Some(found) = verify_candidate(&target, cand) {
+                                    return Some(found);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            r_pos += neg_m_g;
+            r_neg += neg_m_g;
+        }
+        None
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_boundary_and_midrange_positive_scalars() {
+        let bound = 100_000;
+        for d in [1u64, 2, 315, 316, 317, 54_321, 99_999, 100_000] {
+            let q = ProjectivePoint::GENERATOR * Scalar::from(d);
+            assert_eq!(
+                search_bounded_p384(q, bound),
+                Some(ScalarFinding::SmallPositive(d))
+            );
+        }
+    }
+
+    #[test]
+    fn finds_negated_weak_scalars() {
+        let bound = 100_000;
+        for d in [1u64, 19, 77_777, 100_000] {
+            let q = ProjectivePoint::GENERATOR * (-Scalar::from(d));
+            assert_eq!(
+                search_bounded_p384(q, bound),
+                Some(ScalarFinding::SmallNegated(d))
+            );
+        }
+    }
+
+    #[test]
+    fn passes_high_entropy_scalar_outside_bound() {
+        // Large ~192-bit scalar well outside any small-interval bound
+        let large = Scalar::from(u64::MAX) * Scalar::from(u64::MAX) * Scalar::from(u64::MAX);
+        let q = ProjectivePoint::GENERATOR * large;
+        assert_eq!(search_bounded_p384(q, 50_000), None);
+    }
+
+    #[test]
+    fn rejects_identity_and_zero_bound_cleanly() {
+        assert_eq!(search_bounded_p384(ProjectivePoint::IDENTITY, 1000), None);
+        let q = ProjectivePoint::GENERATOR * Scalar::from(5u64);
+        assert_eq!(search_bounded_p384(q, 0), None);
+    }
+}
+
+============================================================
+FILE: crates/healer-keygate/src/hsm.rs
+============================================================
+use cryptoki::{
+    context::{CInitializeArgs, CInitializeFlags, Pkcs11},
+    object::{Attribute, AttributeType, ObjectClass},
+    session::UserType,
+    types::AuthPin,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, path::Path};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum HsmError {
+    #[error("PKCS#11 error: {0}")]
+    Pkcs11(#[from] cryptoki::error::Error),
+    #[error("token with label '{0}' not found in any initialized slot")]
+    TokenNotFound(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HsmObjectRecord {
+    pub object_class: String,
+    pub label: String,
+    pub id_hex: String,
+    pub extractable: Option<bool>,
+    pub ec_point_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestEntry {
+    pub object_class: String,
+    pub label: String,
+    pub id_hex: String,
+    pub allow_extractable: bool,
+    pub expected_ec_point_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CeremonyManifest {
+    pub entries: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct BijectionReport {
+    pub unexpected_on_hsm: Vec<String>,
+    pub missing_from_hsm: Vec<String>,
+    pub policy_violations: Vec<String>,
+    pub spki_mismatches: Vec<String>,
+}
+
+impl BijectionReport {
+    pub fn is_clean(&self) -> bool {
+        self.unexpected_on_hsm.is_empty()
+            && self.missing_from_hsm.is_empty()
+            && self.policy_violations.is_empty()
+            && self.spki_mismatches.is_empty()
+    }
+}
+
+fn record_key(class: &str, label: &str, id_hex: &str) -> String {
+    format!("{}:{}:{}", class, label, id_hex.to_lowercase())
+}
+
+/// Pure, deterministic 1-to-1 bijection check between observed HSM objects and a ceremony manifest.
+pub fn verify_inventory_bijection(
+    observed: &[HsmObjectRecord],
+    manifest: &CeremonyManifest,
+) -> BijectionReport {
+    let mut report = BijectionReport::default();
+
+    let mut expected_map: HashMap<String, &ManifestEntry> = HashMap::new();
+    for entry in &manifest.entries {
+        expected_map.insert(
+            record_key(&entry.object_class, &entry.label, &entry.id_hex),
+            entry,
+        );
+    }
+
+    let mut seen_keys: HashMap<String, usize> = HashMap::new();
+
+    for obj in observed {
+        let key = record_key(&obj.object_class, &obj.label, &obj.id_hex);
+        *seen_keys.entry(key.clone()).or_insert(0) += 1;
+
+        match expected_map.get(&key) {
+            None => {
+                report.unexpected_on_hsm.push(key);
+            }
+            Some(entry) => {
+                if obj.extractable == Some(true) && !entry.allow_extractable {
+                    report.policy_violations.push(format!(
+                        "{} has CKA_EXTRACTABLE=true (forbidden by manifest)",
+                        key
+                    ));
+                }
+                if let Some(expected_pt) = &entry.expected_ec_point_hex {
+                    match &obj.ec_point_hex {
+                        Some(actual_pt)
+                            if actual_pt.eq_ignore_ascii_case(expected_pt.trim()) => {}
+                        actual => {
+                            report.spki_mismatches.push(format!(
+                                "{} EC_POINT mismatch: expected {}, got {:?}",
+                                key, expected_pt, actual
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Flag duplicate identical objects on the HSM
+    for (k, count) in &seen_keys {
+        if *count > 1 {
+            report
+                .unexpected_on_hsm
+                .push(format!("{} (duplicate count: {})", k, count));
+        }
+    }
+
+    // Flag approved manifest entries missing from the HSM
+    for k in expected_map.keys() {
+        if !seen_keys.contains_key(k) {
+            report.missing_from_hsm.push(k.clone());
+        }
+    }
+
+    report
+}
+
+fn class_name(c: ObjectClass) -> String {
+    if c == ObjectClass::PUBLIC_KEY {
+        "PUBLIC_KEY".to_string()
+    } else if c == ObjectClass::PRIVATE_KEY {
+        "PRIVATE_KEY".to_string()
+    } else if c == ObjectClass::SECRET_KEY {
+        "SECRET_KEY".to_string()
+    } else if c == ObjectClass::CERTIFICATE {
+        "CERTIFICATE".to_string()
+    } else {
+        format!("{:?}", c)
+    }
+}
+
+/// Connects to any PKCS#11 shared library and dumps every object on the target token.
+pub fn read_pkcs11_inventory(
+    module_path: &Path,
+    token_label: &str,
+    user_pin: &str,
+) -> Result<Vec<HsmObjectRecord>, HsmError> {
+    let pkcs11 = Pkcs11::new(module_path)?;
+    pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))?;
+
+    let mut target_slot = None;
+    for slot in pkcs11.get_slots_with_token()? {
+        let info = pkcs11.get_token_info(slot)?;
+        if info.label().trim() == token_label.trim() {
+            target_slot = Some(slot);
+            break;
+        }
+    }
+    let slot = target_slot.ok_or_else(|| HsmError::TokenNotFound(token_label.to_string()))?;
+
+    let session = pkcs11.open_ro_session(slot)?;
+    let pin = AuthPin::new(user_pin.to_string().into_boxed_str());
+    session.login(UserType::User, Some(&pin))?;
+
+    let handles = session.find_objects(&[])?;
+    let mut records = Vec::with_capacity(handles.len());
+
+    for handle in handles {
+        // Query each attribute individually so vendor-specific omissions never abort the scan
+        let mut obj_class = "UNKNOWN".to_string();
+        if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::Class]) {
+            if let Some(Attribute::Class(c)) = attrs.first() {
+                obj_class = class_name(*c);
+            }
+        }
+
+        let mut label = String::new();
+        if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::Label]) {
+            if let Some(Attribute::Label(bytes)) = attrs.first() {
+                label = String::from_utf8_lossy(bytes).trim().to_string();
+            }
+        }
+
+        let mut id_hex = String::new();
+        if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::Id]) {
+            if let Some(Attribute::Id(bytes)) = attrs.first() {
+                id_hex = hex::encode(bytes);
+            }
+        }
+
+        let mut extractable = None;
+        if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::Extractable]) {
+            if let Some(Attribute::Extractable(flag)) = attrs.first() {
+                extractable = Some(*flag);
+            }
+        }
+
+        let mut ec_point_hex = None;
+        if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::EcPoint]) {
+            if let Some(Attribute::EcPoint(bytes)) = attrs.first() {
+                ec_point_hex = Some(hex::encode(bytes));
+            }
+        }
+
+        records.push(HsmObjectRecord {
+            object_class: obj_class,
+            label,
+            id_hex,
+            extractable,
+            ec_point_hex,
+        });
+    }
+
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest() -> CeremonyManifest {
+        CeremonyManifest {
+            entries: vec![
+                ManifestEntry {
+                    object_class: "PRIVATE_KEY".into(),
+                    label: "prod-signing-key".into(),
+                    id_hex: "01".into(),
+                    allow_extractable: false,
+                    expected_ec_point_hex: None,
+                },
+                ManifestEntry {
+                    object_class: "PUBLIC_KEY".into(),
+                    label: "prod-signing-key".into(),
+                    id_hex: "01".into(),
+                    allow_extractable: false,
+                    expected_ec_point_hex: Some("04aabbcc".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn passes_exact_bijection() {
+        let observed = vec![
+            HsmObjectRecord {
+                object_class: "PRIVATE_KEY".into(),
+                label: "prod-signing-key".into(),
+                id_hex: "01".into(),
+                extractable: Some(false),
+                ec_point_hex: None,
+            },
+            HsmObjectRecord {
+                object_class: "PUBLIC_KEY".into(),
+                label: "prod-signing-key".into(),
+                id_hex: "01".into(),
+                extractable: None,
+                ec_point_hex: Some("04aabbcc".into()),
+            },
+        ];
+        assert!(verify_inventory_bijection(&observed, &sample_manifest()).is_clean());
+    }
+
+    #[test]
+    fn catches_rogue_extra_key_and_extractable_violation() {
+        let observed = vec![
+            HsmObjectRecord {
+                object_class: "PRIVATE_KEY".into(),
+                label: "prod-signing-key".into(),
+                id_hex: "01".into(),
+                extractable: Some(true), // Policy violation
+                ec_point_hex: None,
+            },
+            HsmObjectRecord {
+                object_class: "PUBLIC_KEY".into(),
+                label: "prod-signing-key".into(),
+                id_hex: "01".into(),
+                extractable: None,
+                ec_point_hex: Some("04deadbeef".into()), // SPKI mismatch
+            },
+            HsmObjectRecord {
+                object_class: "PRIVATE_KEY".into(),
+                label: "rogue-test-key".into(), // Extra key
+                id_hex: "02".into(),
+                extractable: Some(true),
+                ec_point_hex: None,
+            },
+        ];
+        let report = verify_inventory_bijection(&observed, &sample_manifest());
+        assert!(!report.is_clean());
+        assert_eq!(report.unexpected_on_hsm.len(), 1);
+        assert_eq!(report.policy_violations.len(), 1);
+        assert_eq!(report.spki_mismatches.len(), 1);
+    }
+}
+
+============================================================
+FILE: crates/healer-keygate/src/lib.rs
+============================================================
+pub mod dlp;
+pub mod hsm;
+
+use dlp::{search_bounded_p384, ScalarFinding};
+use p384::{pkcs8::DecodePublicKey, PublicKey};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum KeyGateError {
+    #[error("invalid hex encoding: {0}")]
+    InvalidHex(#[from] hex::FromHexError),
+    #[error("invalid SEC1 P-384 public key: {0}")]
+    InvalidSec1(String),
+    #[error("invalid PEM SPKI P-384 public key: {0}")]
+    InvalidPem(String),
+}
+
+pub fn audit_p384_sec1_hex(pubkey_hex: &str, bound: u64) -> Result<Option<ScalarFinding>, KeyGateError> {
+    let bytes = hex::decode(pubkey_hex.trim())?;
+    let pk = PublicKey::from_sec1_bytes(&bytes)
+        .map_err(|e| KeyGateError::InvalidSec1(e.to_string()))?;
+    Ok(search_bounded_p384(pk.to_projective(), bound))
+}
+
+pub fn audit_p384_pem(pem_str: &str, bound: u64) -> Result<Option<ScalarFinding>, KeyGateError> {
+    let pk = PublicKey::from_public_key_pem(pem_str)
+        .map_err(|e| KeyGateError::InvalidPem(e.to_string()))?;
+    Ok(search_bounded_p384(pk.to_projective(), bound))
+}
+
+============================================================
+FILE: crates/healer-keygate/src/main.rs
+============================================================
+use clap::{Parser, Subcommand};
+use healer_keygate::{
+    audit_p384_pem, audit_p384_sec1_hex,
+    dlp::ScalarFinding,
+    hsm::{read_pkcs11_inventory, verify_inventory_bijection, CeremonyManifest},
+};
+use std::{fs, path::PathBuf, process::ExitCode, time::Instant};
+
+#[derive(Parser)]
+#[command(name = "healer-keygate", about = "Cryptographic key-structure & HSM ceremony auditor")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Audit a P-384 public key against bounded positive and negated scalar intervals
+    Scan {
+        #[arg(long, conflicts_with = "pem")]
+        sec1_hex: Option<String>,
+
+        #[arg(long, conflicts_with = "sec1_hex")]
+        pem: Option<PathBuf>,
+
+        #[arg(long, default_value_t = 1_048_576)]
+        bound: u64,
+    },
+    /// Dump all PKCS#11 objects currently present on an HSM token as JSON
+    HsmDump {
+        #[arg(long, default_value = "/usr/lib/softhsm/libsofthsm2.so")]
+        module: PathBuf,
+
+        #[arg(long)]
+        token: String,
+
+        #[arg(long)]
+        pin: String,
+    },
+    /// Verify strict 1-to-1 bijection between live HSM objects and an approved manifest JSON
+    HsmAudit {
+        #[arg(long, default_value = "/usr/lib/softhsm/libsofthsm2.so")]
+        module: PathBuf,
+
+        #[arg(long)]
+        token: String,
+
+        #[arg(long)]
+        pin: String,
+
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Scan {
+            sec1_hex,
+            pem,
+            bound,
+        } => {
+            let start = Instant::now();
+            let result = if let Some(hex_str) = sec1_hex {
+                audit_p384_sec1_hex(&hex_str, bound)
+            } else if let Some(path) = pem {
+                match fs::read_to_string(&path) {
+                    Ok(content) => audit_p384_pem(&content, bound),
+                    Err(e) => {
+                        eprintln!("[ERROR] Failed to read {}: {}", path.display(), e);
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                eprintln!("[ERROR] Provide either --sec1-hex <HEX> or --pem <FILE>");
+                return ExitCode::from(2);
+            };
+
+            let elapsed = start.elapsed();
+            match result {
+                Ok(Some(ScalarFinding::SmallPositive(d))) => {
+                    println!("[FAIL] Weak scalar recovered: d = {} (elapsed: {:?})", d, elapsed);
+                    ExitCode::from(1)
+                }
+                Ok(Some(ScalarFinding::SmallNegated(d))) => {
+                    println!("[FAIL] Negated weak scalar recovered: d = n - {} (elapsed: {:?})", d, elapsed);
+                    ExitCode::from(1)
+                }
+                Ok(None) => {
+                    println!("[PASS] No scalar found within +/-{} (elapsed: {:?})", bound, elapsed);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::HsmDump { module, token, pin } => {
+            match read_pkcs11_inventory(&module, &token, &pin) {
+                Ok(records) => {
+                    println!("{}", serde_json::to_string_pretty(&records).unwrap());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::HsmAudit {
+            module,
+            token,
+            pin,
+            manifest,
+        } => {
+            let manifest_str = match fs::read_to_string(&manifest) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[ERROR] Failed to read manifest {}: {}", manifest.display(), e);
+                    return ExitCode::from(2);
+                }
+            };
+            let parsed_manifest: CeremonyManifest = match serde_json::from_str(&manifest_str) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[ERROR] Invalid manifest JSON: {}", e);
+                    return ExitCode::from(2);
+                }
+            };
+            match read_pkcs11_inventory(&module, &token, &pin) {
+                Ok(records) => {
+                    let report = verify_inventory_bijection(&records, &parsed_manifest);
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if report.is_clean() {
+                        println!("[PASS] HSM inventory matches ceremony manifest 1-to-1.");
+                        ExitCode::SUCCESS
+                    } else {
+                        println!("[FAIL] HSM inventory bijection violated.");
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {}", e);
+                    ExitCode::from(2)
+                }
+            }
+        }
+    }
+}
+
+============================================================
+FILE: crates/healer-ir/Cargo.toml
+============================================================
+[package]
+name = "healer-ir"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+============================================================
+FILE: crates/healer-ir/src/artifact.rs
+============================================================
+use crate::lattice::{AuthLattice, AuthorityLattice};
+use serde::{Deserialize, Serialize};
+
+/// How long a signed artifact retains authority after minting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersistenceClass {
+    /// Consumed in a single atomic execution.
+    Ephemeral,
+    /// Pre-signed bearer capability valid until expiry or nonce exhaustion.
+    BearerWindow {
+        valid_until_epoch: Option<u64>,
+        replayable_nonces: u64,
+    },
+    /// Mutates durable on-chain, PKI, or cloud state until explicitly revoked.
+    PersistentState,
+}
+
+/// Domain/chain replay boundary of a signed artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayScope {
+    /// Bound to a single chain ID, account, or tenant identifier.
+    Scoped(String),
+    /// Replayable across multiple chains, accounts, or tenants (e.g., wildcard scope).
+    CrossDomainWildcard,
+}
+
+/// Mechanism required to sever authority once minted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RevocationMechanism {
+    None,
+    NonceSweep,
+    CrlOrOcsp,
+    IamGrantRevoke,
+}
+
+/// Canonical Signable Authority IR (SA-IR) node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignableArtifact {
+    pub artifact_id: String,
+    pub issuer_key_id: String,
+    pub granted_authority: AuthLattice,
+    pub persistence: PersistenceClass,
+    pub replay_scope: ReplayScope,
+    pub revocation: RevocationMechanism,
+}
+
+impl SignableArtifact {
+    /// Returns true if the artifact mints any authority above the approved policy ceiling.
+    pub fn exceeds_policy(&self, policy_ceiling: &AuthLattice) -> bool {
+        !self.granted_authority.leq(policy_ceiling)
+    }
+
+    /// Returns true if the minted bearer artifact can outlive the Policy Enforcement Point.
+    pub fn outlives_pep(&self) -> bool {
+        matches!(
+            self.persistence,
+            PersistenceClass::BearerWindow { .. } | PersistenceClass::PersistentState
+        ) || matches!(self.replay_scope, ReplayScope::CrossDomainWildcard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lattice::EvmCap;
+
+    #[test]
+    fn detects_policy_escalation_and_pep_survival() {
+        let ceiling = AuthLattice::evm_only([EvmCap::NativeTransfer]);
+
+        let escalated = SignableArtifact {
+            artifact_id: "art-001".into(),
+            issuer_key_id: "key-01".into(),
+            granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation]),
+            persistence: PersistenceClass::PersistentState,
+            replay_scope: ReplayScope::CrossDomainWildcard,
+            revocation: RevocationMechanism::NonceSweep,
+        };
+
+        assert!(escalated.exceeds_policy(&ceiling));
+        assert!(escalated.outlives_pep());
+    }
+}
+
+============================================================
+FILE: crates/healer-ir/src/codec.rs
+============================================================
+use crate::artifact::SignableArtifact;
+
+/// Generic decoder interface representing one parser in the signing pipeline
+/// (Policy Engine, Signing Daemon, or Target Verifier).
+pub trait ArtifactDecoder {
+    fn name(&self) -> &'static str;
+    fn decode(&self, raw: &[u8]) -> Result<SignableArtifact, String>;
+}
+
+/// Outcome of Three-View Parser Equivalence verification on identical raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EquivalenceVerdict {
+    /// All three views accept the bytes and decode the exact same canonical IR.
+    Equivalent(SignableArtifact),
+    /// All three views reject the bytes (consistent safe failure).
+    RejectedByAll,
+    /// Views disagree on whether the bytes are syntactically valid.
+    AcceptanceMismatch {
+        policy_ok: bool,
+        signer_ok: bool,
+        verifier_ok: bool,
+    },
+    /// CRITICAL: All three views accept the bytes, but decode different meanings.
+    SemanticDifferential {
+        policy: SignableArtifact,
+        signer: SignableArtifact,
+        verifier: SignableArtifact,
+    },
+}
+
+impl EquivalenceVerdict {
+    pub fn is_safe(&self) -> bool {
+        matches!(
+            self,
+            EquivalenceVerdict::Equivalent(_) | EquivalenceVerdict::RejectedByAll
+        )
+    }
+}
+
+/// Feeds the exact same byte slice into Policy, Signer, and Verifier decoders
+/// to catch acceptance mismatches and semantic parser differentials.
+pub fn verify_three_view_equivalence(
+    raw: &[u8],
+    policy: &dyn ArtifactDecoder,
+    signer: &dyn ArtifactDecoder,
+    verifier: &dyn ArtifactDecoder,
+) -> EquivalenceVerdict {
+    let p = policy.decode(raw);
+    let s = signer.decode(raw);
+    let v = verifier.decode(raw);
+
+    match (p, s, v) {
+        (Ok(pa), Ok(sa), Ok(va)) => {
+            if pa == sa && sa == va {
+                EquivalenceVerdict::Equivalent(pa)
+            } else {
+                EquivalenceVerdict::SemanticDifferential {
+                    policy: pa,
+                    signer: sa,
+                    verifier: va,
+                }
+            }
+        }
+        (Err(_), Err(_), Err(_)) => EquivalenceVerdict::RejectedByAll,
+        (pr, sr, vr) => EquivalenceVerdict::AcceptanceMismatch {
+            policy_ok: pr.is_ok(),
+            signer_ok: sr.is_ok(),
+            verifier_ok: vr.is_ok(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        artifact::{PersistenceClass, ReplayScope, RevocationMechanism},
+        lattice::{AuthLattice, EvmCap},
+    };
+
+    struct JsonStrictDecoder(&'static str);
+    impl ArtifactDecoder for JsonStrictDecoder {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn decode(&self, raw: &[u8]) -> Result<SignableArtifact, String> {
+            serde_json::from_slice(raw).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Simulates a permissive parser that ignores trailing bytes and reinterprets scope.
+    struct PermissiveVerifierDecoder;
+    impl ArtifactDecoder for PermissiveVerifierDecoder {
+        fn name(&self) -> &'static str {
+            "permissive-verifier"
+        }
+        fn decode(&self, raw: &[u8]) -> Result<SignableArtifact, String> {
+            let mut art: SignableArtifact =
+                serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+            // Simulate a parser bug where empty/zero scope is treated as wildcard
+            if art.replay_scope == ReplayScope::Scoped("0".into()) {
+                art.replay_scope = ReplayScope::CrossDomainWildcard;
+            }
+            Ok(art)
+        }
+    }
+
+    fn base_artifact(scope: ReplayScope) -> SignableArtifact {
+        SignableArtifact {
+            artifact_id: "tx-42".into(),
+            issuer_key_id: "signer-a".into(),
+            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer]),
+            persistence: PersistenceClass::Ephemeral,
+            replay_scope: scope,
+            revocation: RevocationMechanism::None,
+        }
+    }
+
+    #[test]
+    fn passes_when_all_three_views_agree() {
+        let art = base_artifact(ReplayScope::Scoped("1".into()));
+        let bytes = serde_json::to_vec(&art).unwrap();
+
+        let p = JsonStrictDecoder("policy");
+        let s = JsonStrictDecoder("signer");
+        let v = JsonStrictDecoder("verifier");
+
+        let verdict = verify_three_view_equivalence(&bytes, &p, &s, &v);
+        assert!(verdict.is_safe());
+        assert_eq!(verdict, EquivalenceVerdict::Equivalent(art));
+    }
+
+    #[test]
+    fn flags_semantic_parser_differential() {
+        // Policy and Signer treat "0" as Scoped("0"), while Verifier treats "0" as CrossDomainWildcard
+        let art = base_artifact(ReplayScope::Scoped("0".into()));
+        let bytes = serde_json::to_vec(&art).unwrap();
+
+        let p = JsonStrictDecoder("policy");
+        let s = JsonStrictDecoder("signer");
+        let v = PermissiveVerifierDecoder;
+
+        let verdict = verify_three_view_equivalence(&bytes, &p, &s, &v);
+        assert!(!verdict.is_safe());
+        assert!(matches!(
+            verdict,
+            EquivalenceVerdict::SemanticDifferential { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_corrupt_bytes_consistently() {
+        let p = JsonStrictDecoder("policy");
+        let s = JsonStrictDecoder("signer");
+        let v = JsonStrictDecoder("verifier");
+
+        let verdict = verify_three_view_equivalence(b"not-valid-bytes", &p, &s, &v);
+        assert!(verdict.is_safe());
+        assert_eq!(verdict, EquivalenceVerdict::RejectedByAll);
+    }
+}
+
+============================================================
+FILE: crates/healer-ir/src/lattice.rs
+============================================================
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Core algebraic interface for a bounded authority lattice.
+pub trait AuthorityLattice: Sized + PartialEq + Eq + Clone {
+    /// Least element (no authority).
+    fn bottom() -> Self;
+    /// Greatest element (unbounded/wildcard authority).
+    fn top() -> Self;
+    /// Partial order: returns true iff every authority in `self` is permitted by `other`.
+    fn leq(&self, other: &Self) -> bool;
+    /// Least upper bound (union of authorities).
+    fn join(&self, other: &Self) -> Self;
+    /// Greatest lower bound (intersection of authorities).
+    fn meet(&self, other: &Self) -> Self;
+
+    fn is_bottom(&self) -> bool {
+        *self == Self::bottom()
+    }
+}
+
+/// Bounded powerset lattice over an arbitrary capability type `T`.
+/// `Top` models wildcard / unbounded authority (e.g., `*` policy or full key control).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapSet<T: Ord> {
+    Finite(BTreeSet<T>),
+    Top,
+}
+
+impl<T: Ord + Clone> CapSet<T> {
+    pub fn from_caps<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        CapSet::Finite(iter.into_iter().collect())
+    }
+
+    pub fn contains(&self, cap: &T) -> bool {
+        match self {
+            CapSet::Top => true,
+            CapSet::Finite(set) => set.contains(cap),
+        }
+    }
+}
+
+impl<T: Ord + Clone> AuthorityLattice for CapSet<T> {
+    fn bottom() -> Self {
+        CapSet::Finite(BTreeSet::new())
+    }
+
+    fn top() -> Self {
+        CapSet::Top
+    }
+
+    fn leq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (_, CapSet::Top) => true,
+            (CapSet::Top, CapSet::Finite(_)) => false,
+            (CapSet::Finite(a), CapSet::Finite(b)) => a.is_subset(b),
+        }
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (CapSet::Top, _) | (_, CapSet::Top) => CapSet::Top,
+            (CapSet::Finite(a), CapSet::Finite(b)) => {
+                CapSet::Finite(a.union(b).cloned().collect())
+            }
+        }
+    }
+
+    fn meet(&self, other: &Self) -> Self {
+        match (self, other) {
+            (CapSet::Top, x) | (x, CapSet::Top) => x.clone(),
+            (CapSet::Finite(a), CapSet::Finite(b)) => {
+                CapSet::Finite(a.intersection(b).cloned().collect())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EvmCap {
+    NativeTransfer,
+    TokenApprove,
+    ContractCall,
+    CodeDelegation,
+    NonceInvalidation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PkiCap {
+    LeafIssue,
+    IntermediateCaSign,
+    CrlSign,
+    OcspSign,
+    CrossSign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CloudCap {
+    KmsSign,
+    RoleAssume,
+    PolicyAttach,
+    GrantCreate,
+    KeyScheduleDelete,
+}
+
+/// Sorted Product Lattice: L_Auth = L_EVM x L_PKI x L_Cloud.
+/// Domains remain strictly isolated; comparisons and joins are component-wise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthLattice {
+    pub evm: CapSet<EvmCap>,
+    pub pki: CapSet<PkiCap>,
+    pub cloud: CapSet<CloudCap>,
+}
+
+impl AuthLattice {
+    pub fn evm_only<I: IntoIterator<Item = EvmCap>>(caps: I) -> Self {
+        Self {
+            evm: CapSet::from_caps(caps),
+            pki: CapSet::bottom(),
+            cloud: CapSet::bottom(),
+        }
+    }
+
+    pub fn pki_only<I: IntoIterator<Item = PkiCap>>(caps: I) -> Self {
+        Self {
+            evm: CapSet::bottom(),
+            pki: CapSet::from_caps(caps),
+            cloud: CapSet::bottom(),
+        }
+    }
+
+    pub fn cloud_only<I: IntoIterator<Item = CloudCap>>(caps: I) -> Self {
+        Self {
+            evm: CapSet::bottom(),
+            pki: CapSet::bottom(),
+            cloud: CapSet::from_caps(caps),
+        }
+    }
+}
+
+impl AuthorityLattice for AuthLattice {
+    fn bottom() -> Self {
+        Self {
+            evm: CapSet::bottom(),
+            pki: CapSet::bottom(),
+            cloud: CapSet::bottom(),
+        }
+    }
+
+    fn top() -> Self {
+        Self {
+            evm: CapSet::top(),
+            pki: CapSet::top(),
+            cloud: CapSet::top(),
+        }
+    }
+
+    fn leq(&self, other: &Self) -> bool {
+        self.evm.leq(&other.evm) && self.pki.leq(&other.pki) && self.cloud.leq(&other.cloud)
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        Self {
+            evm: self.evm.join(&other.evm),
+            pki: self.pki.join(&other.pki),
+            cloud: self.cloud.join(&other.cloud),
+        }
+    }
+
+    fn meet(&self, other: &Self) -> Self {
+        Self {
+            evm: self.evm.meet(&other.evm),
+            pki: self.pki.meet(&other.pki),
+            cloud: self.cloud.meet(&other.cloud),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_lattice_axioms_across_elements() {
+        let a = AuthLattice::evm_only([EvmCap::NativeTransfer]);
+        let b = AuthLattice::evm_only([EvmCap::TokenApprove]);
+        let c = AuthLattice::cloud_only([CloudCap::KmsSign]);
+        let top = AuthLattice::top();
+        let bot = AuthLattice::bottom();
+
+        for x in [&a, &b, &c, &top, &bot] {
+            // Reflexivity & bounds
+            assert!(x.leq(x));
+            assert!(bot.leq(x));
+            assert!(x.leq(&top));
+            assert_eq!(x.join(&bot), *x);
+            assert_eq!(x.meet(&top), *x);
+        }
+
+        // Incomparability of distinct capabilities
+        assert!(!a.leq(&b));
+        assert!(!b.leq(&a));
+
+        // Join is least upper bound, meet is greatest lower bound
+        let ab = a.join(&b);
+        assert!(a.leq(&ab) && b.leq(&ab));
+        assert_eq!(ab.meet(&a), a);
+        assert_eq!(ab.meet(&b), b);
+        assert_eq!(a.meet(&b), bot);
+    }
+
+    #[test]
+    fn preserves_strict_domain_isolation() {
+        let evm_all = AuthLattice {
+            evm: CapSet::top(),
+            pki: CapSet::bottom(),
+            cloud: CapSet::bottom(),
+        };
+        let pki_leaf = AuthLattice::pki_only([PkiCap::LeafIssue]);
+
+        // Unbounded EVM authority still cannot authorize a single PKI action
+        assert!(!pki_leaf.leq(&evm_all));
+        assert_eq!(evm_all.meet(&pki_leaf), AuthLattice::bottom());
+    }
+}
+
+============================================================
+FILE: crates/healer-ir/src/lib.rs
+============================================================
+pub mod artifact;
+pub mod codec;
+pub mod lattice;
+
+============================================================
+FILE: crates/healer-graph/Cargo.toml
+============================================================
+[package]
+name = "healer-graph"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ascent = "0.8.1"
+healer-ir = { version = "0.1.0", path = "../healer-ir" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+============================================================
+FILE: crates/healer-graph/src/dual_cut.rs
+============================================================
+use ascent::ascent;
+use healer_ir::{artifact::SignableArtifact, lattice::AuthLattice};
+use serde::{Deserialize, Serialize};
+
+/// Input topology for Dual-Cut verification.
+/// Completely domain-agnostic: works for cloud IAM, PKI, or Web3 signing pipelines.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct WorkflowGraph {
+    pub untrusted_callers: Vec<String>,
+    pub pep_gates: Vec<String>,
+    pub sign_sinks: Vec<String>,
+    /// Execution / RPC call edges: (caller, callee)
+    pub control_edges: Vec<(String, String)>,
+    /// Data mutation edges: (writer, target_store_or_config)
+    pub write_edges: Vec<(String, String)>,
+    /// Data dependency edges: (reader, source_store_or_config)
+    pub read_edges: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlBypass {
+    pub caller: String,
+    pub sink: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceBypass {
+    pub caller: String,
+    pub tainted_input: String,
+    pub pep_gate: String,
+    pub sink: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DualCutReport {
+    pub control_bypasses: Vec<ControlBypass>,
+    pub provenance_bypasses: Vec<ProvenanceBypass>,
+    pub artifact_escalations: Vec<String>,
+}
+
+impl DualCutReport {
+    pub fn dual_cut_holds(&self) -> bool {
+        self.control_bypasses.is_empty()
+            && self.provenance_bypasses.is_empty()
+            && self.artifact_escalations.is_empty()
+    }
+}
+
+ascent! {
+    struct DualCutProgram;
+
+    // Base EDB relations
+    relation untrusted(String);
+    relation pep_gate(String);
+    relation sign_sink(String);
+    relation control_edge(String, String);
+    relation write_edge(String, String);
+    relation read_edge(String, String);
+
+    // Cut 1: Control-flow reachability that never passes through a PEP gate
+    relation unmediated(String, String);
+    unmediated(src, src) <-- untrusted(src), !pep_gate(src);
+    unmediated(src, nxt) <-- unmediated(src, cur), control_edge(cur, nxt), !pep_gate(nxt);
+
+    relation control_bypass(String, String);
+    control_bypass(src, sink) <-- unmediated(src, sink), sign_sink(sink);
+
+    // Cut 2: Multi-hop input-provenance taint propagation
+    relation tainted(String, String);
+    // Direct or unmediated-service write into a data/config store
+    tainted(src, target) <-- unmediated(src, writer), write_edge(writer, target);
+    // Transitive data pipeline propagation (proc reads tainted store and writes another)
+    tainted(src, out_store) <-- tainted(src, in_store), read_edge(proc_node, in_store), write_edge(proc_node, out_store);
+
+    // Which signing sinks a PEP gate governs
+    relation pep_reaches(String, String);
+    pep_reaches(pep, pep) <-- pep_gate(pep);
+    pep_reaches(pep, nxt) <-- pep_reaches(pep, cur), control_edge(cur, nxt);
+
+    // Provenance cut fails if a PEP governing a sink trusts any tainted input
+    relation provenance_bypass(String, String, String, String);
+    provenance_bypass(src, input, pep, sink) <--
+        tainted(src, input),
+        read_edge(pep, input),
+        pep_gate(pep),
+        pep_reaches(pep, sink),
+        sign_sink(sink);
+}
+
+/// Evaluates both the Control-Flow Cut and the Input-Provenance Cut via Stratified Datalog,
+/// and optionally checks minted artifacts against a policy ceiling from `healer-ir`.
+pub fn evaluate_dual_cut(
+    graph: &WorkflowGraph,
+    artifacts: &[(SignableArtifact, AuthLattice)],
+) -> DualCutReport {
+    let mut prog = DualCutProgram::default();
+
+    prog.untrusted = graph.untrusted_callers.iter().cloned().map(|x| (x,)).collect();
+    prog.pep_gate = graph.pep_gates.iter().cloned().map(|x| (x,)).collect();
+    prog.sign_sink = graph.sign_sinks.iter().cloned().map(|x| (x,)).collect();
+    prog.control_edge = graph.control_edges.clone();
+    prog.write_edge = graph.write_edges.clone();
+    prog.read_edge = graph.read_edges.clone();
+
+    prog.run();
+
+    let mut report = DualCutReport::default();
+
+    for (caller, sink) in prog.control_bypass {
+        report.control_bypasses.push(ControlBypass { caller, sink });
+    }
+    report
+        .control_bypasses
+        .sort_by(|a, b| (&a.caller, &a.sink).cmp(&(&b.caller, &b.sink)));
+
+    for (caller, tainted_input, pep_gate, sink) in prog.provenance_bypass {
+        report.provenance_bypasses.push(ProvenanceBypass {
+            caller,
+            tainted_input,
+            pep_gate,
+            sink,
+        });
+    }
+    report.provenance_bypasses.sort_by(|a, b| {
+        (&a.caller, &a.tainted_input, &a.pep_gate, &a.sink).cmp(&(
+            &b.caller,
+            &b.tainted_input,
+            &b.pep_gate,
+            &b.sink,
+        ))
+    });
+
+    for (artifact, ceiling) in artifacts {
+        if artifact.exceeds_policy(ceiling) {
+            report.artifact_escalations.push(format!(
+                "artifact '{}' exceeds policy ceiling (outlives_pep={})",
+                artifact.artifact_id,
+                artifact.outlives_pep()
+            ));
+        }
+    }
+
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use healer_ir::{
+        artifact::{PersistenceClass, ReplayScope, RevocationMechanism},
+        lattice::EvmCap,
+    };
+
+    #[test]
+    fn passes_when_both_cuts_hold() {
+        let graph = WorkflowGraph {
+            untrusted_callers: vec!["external_api".into()],
+            pep_gates: vec!["policy_engine".into()],
+            sign_sinks: vec!["hsm_signer".into()],
+            control_edges: vec![
+                ("external_api".into(), "router".into()),
+                ("router".into(), "policy_engine".into()),
+                ("policy_engine".into(), "hsm_signer".into()),
+            ],
+            write_edges: vec![("admin_ci".into(), "immutable_policy_db".into())],
+            read_edges: vec![("policy_engine".into(), "immutable_policy_db".into())],
+        };
+
+        let art = SignableArtifact {
+            artifact_id: "tx-1".into(),
+            issuer_key_id: "k1".into(),
+            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer]),
+            persistence: PersistenceClass::Ephemeral,
+            replay_scope: ReplayScope::Scoped("1".into()),
+            revocation: RevocationMechanism::None,
+        };
+        let ceiling = AuthLattice::evm_only([EvmCap::NativeTransfer]);
+
+        let report = evaluate_dual_cut(&graph, &[(art, ceiling)]);
+        assert!(report.dual_cut_holds());
+    }
+
+    #[test]
+    fn catches_control_flow_bypass_around_pep() {
+        let graph = WorkflowGraph {
+            untrusted_callers: vec!["external_api".into()],
+            pep_gates: vec!["policy_engine".into()],
+            sign_sinks: vec!["hsm_signer".into()],
+            control_edges: vec![
+                ("external_api".into(), "policy_engine".into()),
+                ("policy_engine".into(), "hsm_signer".into()),
+                // Shadow debug route skipping PEP
+                ("external_api".into(), "legacy_worker".into()),
+                ("legacy_worker".into(), "hsm_signer".into()),
+            ],
+            write_edges: vec![],
+            read_edges: vec![],
+        };
+
+        let report = evaluate_dual_cut(&graph, &[]);
+        assert!(!report.dual_cut_holds());
+        assert_eq!(report.control_bypasses.len(), 1);
+        assert_eq!(report.control_bypasses[0].sink, "hsm_signer");
+    }
+
+    #[test]
+    fn catches_multi_hop_input_provenance_poisoning() {
+        // Cut 1 (control flow) is 100% intact: all signing goes through policy_engine.
+        // Cut 2 (provenance) fails: external_api -> unmediated_worker -> staging_db -> sync_job -> policy_cache -> policy_engine.
+        let graph = WorkflowGraph {
+            untrusted_callers: vec!["external_api".into()],
+            pep_gates: vec!["policy_engine".into()],
+            sign_sinks: vec!["hsm_signer".into()],
+            control_edges: vec![
+                ("external_api".into(), "policy_engine".into()),
+                ("policy_engine".into(), "hsm_signer".into()),
+                ("external_api".into(), "unmediated_worker".into()),
+            ],
+            write_edges: vec![
+                ("unmediated_worker".into(), "staging_db".into()),
+                ("sync_job".into(), "policy_cache".into()),
+            ],
+            read_edges: vec![
+                ("sync_job".into(), "staging_db".into()),
+                ("policy_engine".into(), "policy_cache".into()),
+            ],
+        };
+
+        let report = evaluate_dual_cut(&graph, &[]);
+        assert!(report.control_bypasses.is_empty());
+        assert_eq!(report.provenance_bypasses.len(), 1);
+        assert_eq!(report.provenance_bypasses[0].tainted_input, "policy_cache");
+        assert_eq!(report.provenance_bypasses[0].pep_gate, "policy_engine");
+    }
+
+    #[test]
+    fn ignores_unrelated_tainted_data_not_read_by_pep() {
+        let graph = WorkflowGraph {
+            untrusted_callers: vec!["external_api".into()],
+            pep_gates: vec!["policy_engine".into()],
+            sign_sinks: vec!["hsm_signer".into()],
+            control_edges: vec![
+                ("external_api".into(), "policy_engine".into()),
+                ("policy_engine".into(), "hsm_signer".into()),
+            ],
+            // Untrusted caller writes to analytics logs, which PEP does NOT read
+            write_edges: vec![("external_api".into(), "analytics_logs".into())],
+            read_edges: vec![("policy_engine".into(), "signed_policy_bundle".into())],
+        };
+
+        let report = evaluate_dual_cut(&graph, &[]);
+        assert!(report.dual_cut_holds());
+    }
+}
+
+============================================================
+FILE: crates/healer-graph/src/lib.rs
+============================================================
+pub mod dual_cut;
+
