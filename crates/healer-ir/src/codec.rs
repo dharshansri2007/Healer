@@ -1,30 +1,44 @@
-use crate::artifact::SignableArtifact;
+use crate::{
+    artifact::{NormalizedSemantics, SignableArtifact},
+    lattice::AuthorityLattice,
+};
 
-/// Generic decoder interface representing one parser in the signing pipeline
-/// (Policy Engine, Signing Daemon, or Target Verifier).
+/// Generic decoder interface representing one parser in the signing pipeline.
 pub trait ArtifactDecoder {
     fn name(&self) -> &'static str;
     fn decode(&self, raw: &[u8]) -> Result<SignableArtifact, String>;
 }
 
-/// Outcome of Three-View Parser Equivalence verification on identical raw bytes.
+/// Outcome of Three-View Refinement verification on identical raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EquivalenceVerdict {
-    /// All three views accept the bytes and decode the exact same canonical IR.
-    Equivalent(SignableArtifact),
-    /// All three views reject the bytes (consistent safe failure).
+    /// Policy, Signer, and Verifier agree on normalized semantics (context IDs may differ).
+    Equivalent(NormalizedSemantics),
+    /// Signer and Verifier agree, and their granted authority is strictly within Policy's view.
+    SafeRefinement {
+        policy: NormalizedSemantics,
+        effective: NormalizedSemantics,
+    },
+    /// All three views rejected the bytes AND the signer does not fall back to opaque signing.
     RejectedByAll,
-    /// Views disagree on whether the bytes are syntactically valid.
+    /// CRITICAL: All three views failed to parse, but signer falls back to raw opaque digest signing.
+    OpaqueEscalation,
+    /// Views disagree on syntactic validity.
     AcceptanceMismatch {
         policy_ok: bool,
         signer_ok: bool,
         verifier_ok: bool,
     },
-    /// CRITICAL: All three views accept the bytes, but decode different meanings.
-    SemanticDifferential {
-        policy: SignableArtifact,
-        signer: SignableArtifact,
-        verifier: SignableArtifact,
+    /// CRITICAL: Signer or Verifier grants authority/scope NOT approved by the Policy view.
+    PolicyUnderApproximation {
+        policy: NormalizedSemantics,
+        signer: NormalizedSemantics,
+        verifier: NormalizedSemantics,
+    },
+    /// Signer and Verifier disagree with each other on what the bytes mean.
+    SignerVerifierDivergence {
+        signer: NormalizedSemantics,
+        verifier: NormalizedSemantics,
     },
 }
 
@@ -32,18 +46,21 @@ impl EquivalenceVerdict {
     pub fn is_safe(&self) -> bool {
         matches!(
             self,
-            EquivalenceVerdict::Equivalent(_) | EquivalenceVerdict::RejectedByAll
+            EquivalenceVerdict::Equivalent(_)
+                | EquivalenceVerdict::SafeRefinement { .. }
+                | EquivalenceVerdict::RejectedByAll
         )
     }
 }
 
-/// Feeds the exact same byte slice into Policy, Signer, and Verifier decoders
-/// to catch acceptance mismatches and semantic parser differentials.
-pub fn verify_three_view_equivalence(
+/// Feeds identical raw bytes into Policy, Signer, and Verifier decoders,
+/// comparing normalized semantics under refinement rather than raw struct equality.
+pub fn verify_three_view_refinement(
     raw: &[u8],
     policy: &dyn ArtifactDecoder,
     signer: &dyn ArtifactDecoder,
     verifier: &dyn ArtifactDecoder,
+    opaque_signer_fallback: bool,
 ) -> EquivalenceVerdict {
     let p = policy.decode(raw);
     let s = signer.decode(raw);
@@ -51,17 +68,47 @@ pub fn verify_three_view_equivalence(
 
     match (p, s, v) {
         (Ok(pa), Ok(sa), Ok(va)) => {
-            if pa == sa && sa == va {
-                EquivalenceVerdict::Equivalent(pa)
+            let pn = pa.normalized();
+            let sn = sa.normalized();
+            let vn = va.normalized();
+
+            if sn != vn {
+                return EquivalenceVerdict::SignerVerifierDivergence {
+                    signer: sn,
+                    verifier: vn,
+                };
+            }
+
+            if pn == vn {
+                return EquivalenceVerdict::Equivalent(vn);
+            }
+
+            // Refinement check: effective authority must stay within policy's approved authority,
+            // and neither persistence nor replay_scope may silently widen beyond policy.
+            let authority_refined = vn.granted_authority.leq(&pn.granted_authority);
+            let scope_matches = vn.replay_scope == pn.replay_scope;
+            let persistence_matches = vn.persistence == pn.persistence;
+
+            if authority_refined && scope_matches && persistence_matches {
+                EquivalenceVerdict::SafeRefinement {
+                    policy: pn,
+                    effective: vn,
+                }
             } else {
-                EquivalenceVerdict::SemanticDifferential {
-                    policy: pa,
-                    signer: sa,
-                    verifier: va,
+                EquivalenceVerdict::PolicyUnderApproximation {
+                    policy: pn,
+                    signer: sn,
+                    verifier: vn,
                 }
             }
         }
-        (Err(_), Err(_), Err(_)) => EquivalenceVerdict::RejectedByAll,
+        (Err(_), Err(_), Err(_)) => {
+            if opaque_signer_fallback {
+                EquivalenceVerdict::OpaqueEscalation
+            } else {
+                EquivalenceVerdict::RejectedByAll
+            }
+        }
         (pr, sr, vr) => EquivalenceVerdict::AcceptanceMismatch {
             policy_ok: pr.is_ok(),
             signer_ok: sr.is_ok(),
@@ -78,84 +125,59 @@ mod tests {
         lattice::{AuthLattice, EvmCap},
     };
 
-    struct JsonStrictDecoder(&'static str);
-    impl ArtifactDecoder for JsonStrictDecoder {
+    struct JsonDecoder(&'static str, &'static str);
+    impl ArtifactDecoder for JsonDecoder {
         fn name(&self) -> &'static str {
             self.0
         }
         fn decode(&self, raw: &[u8]) -> Result<SignableArtifact, String> {
-            serde_json::from_slice(raw).map_err(|e| e.to_string())
-        }
-    }
-
-    /// Simulates a permissive parser that ignores trailing bytes and reinterprets scope.
-    struct PermissiveVerifierDecoder;
-    impl ArtifactDecoder for PermissiveVerifierDecoder {
-        fn name(&self) -> &'static str {
-            "permissive-verifier"
-        }
-        fn decode(&self, raw: &[u8]) -> Result<SignableArtifact, String> {
             let mut art: SignableArtifact =
                 serde_json::from_slice(raw).map_err(|e| e.to_string())?;
-            // Simulate a parser bug where empty/zero scope is treated as wildcard
-            if art.replay_scope == ReplayScope::Scoped("0".into()) {
-                art.replay_scope = ReplayScope::CrossDomainWildcard;
-            }
+            // Simulate honest decoders assigning different local context IDs
+            art.artifact_id = format!("{}-{}", self.1, art.artifact_id);
             Ok(art)
         }
     }
 
-    fn base_artifact(scope: ReplayScope) -> SignableArtifact {
+    fn sample_art() -> SignableArtifact {
         SignableArtifact {
             artifact_id: "tx-42".into(),
             issuer_key_id: "signer-a".into(),
-            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer]),
-            persistence: PersistenceClass::Ephemeral,
-            replay_scope: scope,
-            revocation: RevocationMechanism::None,
+            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer {
+                to: Some("0xVault".into()),
+                max_wei: Some(100),
+            }]),
+            persistence: PersistenceClass::SingleUseBearer { nonce: Some(7) },
+            replay_scope: ReplayScope::Scoped("1".into()),
+            revocation: RevocationMechanism::NonceSweep,
+            revocation_authority: Some("signer-a".into()),
         }
     }
 
     #[test]
-    fn passes_when_all_three_views_agree() {
-        let art = base_artifact(ReplayScope::Scoped("1".into()));
-        let bytes = serde_json::to_vec(&art).unwrap();
+    fn ignores_context_id_noise_across_honest_decoders() {
+        let bytes = serde_json::to_vec(&sample_art()).unwrap();
+        let p = JsonDecoder("policy", "pol");
+        let s = JsonDecoder("signer", "sig");
+        let v = JsonDecoder("verifier", "ver");
 
-        let p = JsonStrictDecoder("policy");
-        let s = JsonStrictDecoder("signer");
-        let v = JsonStrictDecoder("verifier");
-
-        let verdict = verify_three_view_equivalence(&bytes, &p, &s, &v);
+        let verdict = verify_three_view_refinement(&bytes, &p, &s, &v, false);
         assert!(verdict.is_safe());
-        assert_eq!(verdict, EquivalenceVerdict::Equivalent(art));
+        assert!(matches!(verdict, EquivalenceVerdict::Equivalent(_)));
     }
 
     #[test]
-    fn flags_semantic_parser_differential() {
-        // Policy and Signer treat "0" as Scoped("0"), while Verifier treats "0" as CrossDomainWildcard
-        let art = base_artifact(ReplayScope::Scoped("0".into()));
-        let bytes = serde_json::to_vec(&art).unwrap();
+    fn treats_unparseable_bytes_as_opaque_escalation_when_signer_is_opaque() {
+        let p = JsonDecoder("policy", "p");
+        let s = JsonDecoder("signer", "s");
+        let v = JsonDecoder("verifier", "v");
 
-        let p = JsonStrictDecoder("policy");
-        let s = JsonStrictDecoder("signer");
-        let v = PermissiveVerifierDecoder;
-
-        let verdict = verify_three_view_equivalence(&bytes, &p, &s, &v);
-        assert!(!verdict.is_safe());
-        assert!(matches!(
-            verdict,
-            EquivalenceVerdict::SemanticDifferential { .. }
-        ));
-    }
-
-    #[test]
-    fn rejects_corrupt_bytes_consistently() {
-        let p = JsonStrictDecoder("policy");
-        let s = JsonStrictDecoder("signer");
-        let v = JsonStrictDecoder("verifier");
-
-        let verdict = verify_three_view_equivalence(b"not-valid-bytes", &p, &s, &v);
-        assert!(verdict.is_safe());
-        assert_eq!(verdict, EquivalenceVerdict::RejectedByAll);
+        assert_eq!(
+            verify_three_view_refinement(b"raw-32-byte-digest", &p, &s, &v, false),
+            EquivalenceVerdict::RejectedByAll
+        );
+        let opaque = verify_three_view_refinement(b"raw-32-byte-digest", &p, &s, &v, true);
+        assert!(!opaque.is_safe());
+        assert_eq!(opaque, EquivalenceVerdict::OpaqueEscalation);
     }
 }

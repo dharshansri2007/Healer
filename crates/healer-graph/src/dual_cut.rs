@@ -377,10 +377,11 @@ mod tests {
             artifact: SignableArtifact {
                 artifact_id: id.into(),
                 issuer_key_id: "k1".into(),
-                granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer]),
-                persistence: PersistenceClass::Ephemeral,
+                granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]),
+                persistence: PersistenceClass::SingleUseBearer { nonce: Some(1) },
                 replay_scope: ReplayScope::Scoped("1".into()),
                 revocation: RevocationMechanism::None,
+                revocation_authority: None,
             },
         }
     }
@@ -390,7 +391,7 @@ mod tests {
         let mut sink_policies = BTreeMap::new();
         sink_policies.insert(
             "hsm_signer".into(),
-            AuthLattice::evm_only([EvmCap::NativeTransfer]),
+            AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]),
         );
 
         let graph = WorkflowGraph {
@@ -417,7 +418,7 @@ mod tests {
         let mut sink_policies = BTreeMap::new();
         sink_policies.insert(
             "hsm_signer".into(),
-            AuthLattice::evm_only([EvmCap::NativeTransfer]),
+            AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]),
         );
 
         let graph = WorkflowGraph {

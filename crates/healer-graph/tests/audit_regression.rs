@@ -11,7 +11,7 @@ fn e(a: &str, b: &str) -> (String, String) {
 
 fn default_policy() -> BTreeMap<String, AuthLattice> {
     let mut m = BTreeMap::new();
-    m.insert(s("hsm_signer"), AuthLattice::evm_only([EvmCap::NativeTransfer]));
+    m.insert(s("hsm_signer"), AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]));
     m
 }
 
@@ -21,10 +21,11 @@ fn benign_artifact() -> SinkArtifact {
         artifact: SignableArtifact {
             artifact_id: s("tx-ok"),
             issuer_key_id: s("k1"),
-            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer]),
-            persistence: PersistenceClass::Ephemeral,
+            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]),
+            persistence: PersistenceClass::SingleUseBearer { nonce: Some(1) },
             replay_scope: ReplayScope::Scoped(s("1")),
             revocation: RevocationMechanism::None,
+                revocation_authority: None,
         },
     }
 }
@@ -33,7 +34,7 @@ fn benign_artifact() -> SinkArtifact {
 #[test]
 fn kills_fn_a_misspelled_sink() {
     let mut policies = BTreeMap::new();
-    policies.insert(s("HSM_Signer"), AuthLattice::evm_only([EvmCap::NativeTransfer]));
+    policies.insert(s("HSM_Signer"), AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]));
     let g = WorkflowGraph {
         untrusted_callers: vec![s("external_api")],
         pep_gates: vec![s("policy_engine")],
@@ -193,10 +194,11 @@ fn kills_fp_g_and_missing_policy() {
         artifact: SignableArtifact {
             artifact_id: s("a1"),
             issuer_key_id: s("k"),
-            granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation]),
+            granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation { delegate: Some("0xSweeper".into()), chain_id: Some(0) }]),
             persistence: PersistenceClass::PersistentState,
             replay_scope: ReplayScope::CrossDomainWildcard,
             revocation: RevocationMechanism::None,
+                revocation_authority: None,
         },
     };
     let r = evaluate_dual_cut(&g_unreachable, &[escalated]).unwrap();

@@ -1,10 +1,8 @@
 # HEALER Project Handoff State
 - **Project:** HEALER (Formal Verification, Input Provenance & Severance of Authority-Minting Workflows)
-- **Completed (16/16 workspace tests passing):**
-  - Layer 1 (`healer-keygate`): Parallel P-384 BSGS bounded DLP (positive + negated scalars, PEM/SEC1 CLI) + live PKCS#11 HSM inventory bijection (`SoftHSMv2` verified).
-  - Layer 2 (`healer-ir`): Sorted Product Lattice (`L_EVM x L_PKI x L_Cloud`), `SignableArtifact` persistence/scope IR, and Three-View Parser Equivalence.
-  - Layer 3 (`healer-graph`): Stratified Datalog (`ascent`) Dual-Cut Prover (Control-Flow Cut + multi-hop Input-Provenance Cut + `healer-ir` policy-ceiling checks).
-- **Next Planned Layers:**
-  - Layer 4 (`healer-prover`): Z3 BMC/CHC multi-step prover + `revm` bytecode summaries + sandbox witness replay.
-  - Layer 5 (`healer-sever`): Chance-constrained MaxSAT + single-tx EIP-7702 nonce sweeper.
-  - Layer 6 (`healer-ml`, optional non-decisional sidecar): Pure-Rust `Burn` priority triage classifier + `Candle`/ONNX plain-English incident briefs.
+- **Completed & Hardened (27/27 workspace tests passing, 0 warnings):**
+  - Layer 1 (`healer-keygate`): Capped BSGS interval DLP (`MAX_SAFE_BOUND`, memory budget, reusable `BabyTable`) + fail-closed PKCS#11 HSM bijection (`CKA_LOCAL`, `CKA_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`, DER-unwrapped `CKA_EC_POINT`, auto-DLP on HSM keys, env/stdin PIN).
+  - Layer 2 (`healer-ir`): Parameterized capabilities (`EvmCap`, `PkiCap`, `CloudCap`), `KeyBinding` cross-domain implication, `Opaque` top element, `ClearDelegation` + revocation soundness checks, and refinement-based Three-View verification.
+  - Layer 3 (`healer-graph`): Fail-closed topology validation, two-tier PEP + declassifier semantics, mutually recursive store/RPC/oracle/sink taint propagation, and 3-state `DualCutVerdict::{Holds, Violated, NoCoverage}`.
+- **Current Milestone:** Layer 4 (`healer-prover`) — Real binary EIP-7702 (`0x04`) / RLP transaction decoding + multi-step witness synthesis (Z3 / state-transition prover) + deterministic severance planning.
+- **Trimmed Scope:** Parked chance-constrained MaxSAT and `healer-ml` until Layer 4 produces real end-to-end witness traces.
