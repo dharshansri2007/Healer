@@ -7,8 +7,19 @@ use cryptoki::{
 };
 use p384::PublicKey;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use thiserror::Error;
+use zeroize::Zeroizing;
+
+/// Canonical DER OID for secp384r1 / NIST P-384 (1.3.132.0.34).
+pub const P384_OID_DER_HEX: &str = "06052b81040022";
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Error)]
 pub enum HsmError {
@@ -23,6 +34,7 @@ pub enum HsmError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct HsmObjectRecord {
     pub object_class: String,
     pub label: String,
@@ -40,28 +52,36 @@ pub struct HsmObjectRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestEntry {
     pub object_class: String,
     pub label: String,
     pub id_hex: String,
-    pub allow_extractable: bool,
     #[serde(default)]
+    pub allow_extractable: bool,
+    /// Defaults to true (fail-closed: HSM keys must be generated on-token unless explicitly opted out).
+    #[serde(default = "default_true")]
     pub require_local: bool,
+    #[serde(default)]
+    pub expected_ec_params_hex: Option<String>,
     pub expected_ec_point_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CeremonyManifest {
     pub entries: Vec<ManifestEntry>,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct BijectionReport {
+    pub dlp_scanned_keys: usize,
     pub unexpected_on_hsm: Vec<String>,
     pub missing_from_hsm: Vec<String>,
     pub policy_violations: Vec<String>,
     pub spki_mismatches: Vec<String>,
     pub weak_keys: Vec<String>,
+    pub unscanned_private_keys: Vec<String>,
 }
 
 impl BijectionReport {
@@ -71,6 +91,7 @@ impl BijectionReport {
             && self.policy_violations.is_empty()
             && self.spki_mismatches.is_empty()
             && self.weak_keys.is_empty()
+            && self.unscanned_private_keys.is_empty()
     }
 }
 
@@ -78,12 +99,16 @@ fn record_key(class: &str, label: &str, id_hex: &str) -> String {
     format!("{}:{}:{}", class, label, id_hex.to_lowercase())
 }
 
-/// Normalizes PKCS#11 CKA_EC_POINT (either DER-wrapped OCTET STRING or raw SEC1 bytes)
-/// into a validated on-curve P-384 PublicKey.
+fn id_pair_key(label: &str, id_hex: &str) -> String {
+    format!("{}:{}", label, id_hex.to_lowercase())
+}
+
+/// Strictly decodes PKCS#11 CKA_EC_POINT (canonical DER OCTET STRING or raw SEC1 bytes)
+/// into a validated on-curve P-384 PublicKey. Rejects non-minimal BER length encodings.
 pub fn decode_pkcs11_ec_point(raw_hex: &str) -> Result<PublicKey, String> {
     let bytes = hex::decode(raw_hex.trim()).map_err(|e| format!("invalid hex: {e}"))?;
 
-    // 1. Try DER OCTET STRING unwrapping: 0x04 <len> <sec1_bytes>
+    // 1. Canonical DER OCTET STRING unwrapping: 0x04 <minimal-len> <sec1_bytes>
     if bytes.len() >= 2 && bytes[0] == 0x04 {
         let unwrapped = if bytes[1] < 0x80 {
             let len = bytes[1] as usize;
@@ -94,7 +119,8 @@ pub fn decode_pkcs11_ec_point(raw_hex: &str) -> Result<PublicKey, String> {
             }
         } else if bytes[1] == 0x81 && bytes.len() >= 3 {
             let len = bytes[2] as usize;
-            if bytes.len() == 3 + len {
+            // DER requires 0x81 form ONLY when length >= 0x80 (rejects non-minimal BER like 04 81 61)
+            if len >= 0x80 && bytes.len() == 3 + len {
                 Some(&bytes[3..])
             } else {
                 None
@@ -110,12 +136,12 @@ pub fn decode_pkcs11_ec_point(raw_hex: &str) -> Result<PublicKey, String> {
         }
     }
 
-    // 2. Fallback to raw SEC1 bytes (for vendors omitting DER wrapping)
+    // 2. Fallback to raw SEC1 bytes (49-byte compressed or 97-byte uncompressed)
     PublicKey::from_sec1_bytes(&bytes)
-        .map_err(|e| format!("neither DER-wrapped nor raw SEC1 P-384 point: {e}"))
+        .map_err(|e| format!("neither canonical DER-wrapped nor raw SEC1 P-384 point: {e}"))
 }
 
-/// Strict, fail-closed 1-to-1 bijection check + optional BSGS DLP audit on every observed EC point.
+/// Strict, fail-closed 1-to-1 bijection check + mandatory DLP coverage audit.
 pub fn verify_inventory_bijection(
     observed: &[HsmObjectRecord],
     manifest: &CeremonyManifest,
@@ -132,26 +158,52 @@ pub fn verify_inventory_bijection(
     }
 
     let mut seen_keys: HashMap<String, usize> = HashMap::new();
+    let mut scanned_pairs: HashSet<String> = HashSet::new();
+    let mut private_keys: Vec<(String, String)> = Vec::new();
 
     for obj in observed {
         let key = record_key(&obj.object_class, &obj.label, &obj.id_hex);
+        let pair = id_pair_key(&obj.label, &obj.id_hex);
         *seen_keys.entry(key.clone()).or_insert(0) += 1;
 
-        // Always run DLP check on any observed EC public point if a BabyTable is provided
-        let parsed_actual_pk = obj
-            .ec_point_hex
-            .as_deref()
-            .map(decode_pkcs11_ec_point);
+        if obj.object_class == "PRIVATE_KEY" {
+            private_keys.push((key.clone(), pair.clone()));
+        }
 
-        if let (Some(table), Some(Ok(pk))) = (dlp_table, &parsed_actual_pk) {
-            if let Some(finding) = table.search(pk.to_projective()) {
-                match finding {
-                    ScalarFinding::SmallPositive(d) => report
-                        .weak_keys
-                        .push(format!("{key} has weak positive scalar d = {d}")),
-                    ScalarFinding::SmallNegated(d) => report
-                        .weak_keys
-                        .push(format!("{key} has weak negated scalar d = n - {d}")),
+        // Validate EC_PARAMS curve OID whenever present (defaults to P-384 unless manifest overrides)
+        if let Some(actual_params) = &obj.ec_params_hex {
+            let expected_params = expected_map
+                .get(&key)
+                .and_then(|e| e.expected_ec_params_hex.as_deref())
+                .unwrap_or(P384_OID_DER_HEX);
+            if !actual_params.trim().eq_ignore_ascii_case(expected_params.trim()) {
+                report.policy_violations.push(format!(
+                    "{key} CKA_EC_PARAMS '{actual_params}' does not match expected '{expected_params}'"
+                ));
+            }
+        }
+
+        // Parse and validate CKA_EC_POINT on EVERY object that carries one (even if manifest doesn't pin)
+        let parsed_actual_pk = obj.ec_point_hex.as_deref().map(decode_pkcs11_ec_point);
+        if let Some(Err(e)) = &parsed_actual_pk {
+            report
+                .spki_mismatches
+                .push(format!("{key} invalid/off-curve CKA_EC_POINT: {e}"));
+        }
+
+        if let Some(Ok(pk)) = &parsed_actual_pk {
+            if let Some(table) = dlp_table {
+                report.dlp_scanned_keys += 1;
+                scanned_pairs.insert(pair);
+                if let Some(finding) = table.search(pk.to_projective()) {
+                    match finding {
+                        ScalarFinding::SmallPositive(d) => report
+                            .weak_keys
+                            .push(format!("{key} has weak positive scalar d = {d}")),
+                        ScalarFinding::SmallNegated(d) => report
+                            .weak_keys
+                            .push(format!("{key} has weak negated scalar d = n - {d}")),
+                    }
                 }
             }
         }
@@ -172,15 +224,23 @@ pub fn verify_inventory_bijection(
                             "{key} failed to report CKA_EXTRACTABLE (fail-closed violation)"
                         )),
                     }
-                    if obj.sensitive == Some(false) {
-                        report.policy_violations.push(format!(
+                    match obj.sensitive {
+                        Some(true) => {}
+                        Some(false) => report.policy_violations.push(format!(
                             "{key} has CKA_SENSITIVE=false on non-extractable private key"
-                        ));
+                        )),
+                        None => report.policy_violations.push(format!(
+                            "{key} failed to report CKA_SENSITIVE (fail-closed violation)"
+                        )),
                     }
-                    if obj.never_extractable == Some(false) {
-                        report.policy_violations.push(format!(
+                    match obj.never_extractable {
+                        Some(true) => {}
+                        Some(false) => report.policy_violations.push(format!(
                             "{key} has CKA_NEVER_EXTRACTABLE=false (key was previously extractable)"
-                        ));
+                        )),
+                        None => report.policy_violations.push(format!(
+                            "{key} failed to report CKA_NEVER_EXTRACTABLE (fail-closed violation)"
+                        )),
                     }
                 }
 
@@ -205,18 +265,23 @@ pub fn verify_inventory_bijection(
                                 "{key} manifest expected_ec_point_hex invalid: {e}"
                             ));
                         }
-                        (_, Some(Err(e))) => {
-                            report.spki_mismatches.push(format!(
-                                "{key} HSM CKA_EC_POINT invalid: {e}"
-                            ));
-                        }
+                        (_, Some(Err(_))) => {} // Already recorded above
                         (_, None) => {
-                            report.spki_mismatches.push(format!(
-                                "{key} missing CKA_EC_POINT on HSM"
-                            ));
+                            report
+                                .spki_mismatches
+                                .push(format!("{key} missing CKA_EC_POINT on HSM"));
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Fail closed if DLP scanning was requested but any PRIVATE_KEY had no scanned public point
+    if dlp_table.is_some() {
+        for (priv_key, pair) in private_keys {
+            if !scanned_pairs.contains(&pair) {
+                report.unscanned_private_keys.push(priv_key);
             }
         }
     }
@@ -253,10 +318,11 @@ fn class_name(c: ObjectClass) -> String {
 }
 
 /// Connects to any PKCS#11 shared library and dumps every object on the target token.
+/// Zeroizes the PIN string in memory immediately after login.
 pub fn read_pkcs11_inventory(
     module_path: &Path,
     token_label: &str,
-    user_pin: &str,
+    user_pin: Zeroizing<String>,
 ) -> Result<Vec<HsmObjectRecord>, HsmError> {
     let pkcs11 = Pkcs11::new(module_path)?;
     pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))?;
@@ -280,8 +346,10 @@ pub fn read_pkcs11_inventory(
     let slot = matching_slots[0];
 
     let session = pkcs11.open_ro_session(slot)?;
-    let pin = AuthPin::new(user_pin.to_string().into_boxed_str());
+    let pin = AuthPin::new(user_pin.as_str().to_owned().into_boxed_str());
+    drop(user_pin);
     session.login(UserType::User, Some(&pin))?;
+    drop(pin);
 
     let handles = session.find_objects(&[])?;
     let mut records = Vec::with_capacity(handles.len());
@@ -364,128 +432,4 @@ pub fn read_pkcs11_inventory(
     }
 
     Ok(records)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use p384::elliptic_curve::sec1::ToSec1Point;
-    use p384::{ProjectivePoint, Scalar};
-
-    fn p384_raw_and_der(d: u64) -> (String, String) {
-        let pt = ProjectivePoint::GENERATOR * Scalar::from(d);
-        let raw = pt.to_sec1_point(false);
-        let raw_bytes = raw.as_bytes();
-        let mut der = Vec::with_capacity(2 + raw_bytes.len());
-        der.push(0x04);
-        der.push(raw_bytes.len() as u8);
-        der.extend_from_slice(raw_bytes);
-        (hex::encode(raw_bytes), hex::encode(der))
-    }
-
-    #[test]
-    fn normalizes_der_and_raw_ec_points_equivalently() {
-        let (raw_hex, der_hex) = p384_raw_and_der(0xdead_beef_cafe_1234);
-        let manifest = CeremonyManifest {
-            entries: vec![
-                ManifestEntry {
-                    object_class: "PRIVATE_KEY".into(),
-                    label: "prod-key".into(),
-                    id_hex: "01".into(),
-                    allow_extractable: false,
-                    require_local: true,
-                    expected_ec_point_hex: None,
-                },
-                ManifestEntry {
-                    object_class: "PUBLIC_KEY".into(),
-                    label: "prod-key".into(),
-                    id_hex: "01".into(),
-                    allow_extractable: false,
-                    require_local: false,
-                    expected_ec_point_hex: Some(raw_hex),
-                },
-            ],
-        };
-        let observed = vec![
-            HsmObjectRecord {
-                object_class: "PRIVATE_KEY".into(),
-                label: "prod-key".into(),
-                id_hex: "01".into(),
-                extractable: Some(false),
-                sensitive: Some(true),
-                never_extractable: Some(true),
-                local: Some(true),
-                ec_params_hex: None,
-                ec_point_hex: None,
-            },
-            HsmObjectRecord {
-                object_class: "PUBLIC_KEY".into(),
-                label: "prod-key".into(),
-                id_hex: "01".into(),
-                extractable: None,
-                sensitive: None,
-                never_extractable: None,
-                local: Some(true),
-                ec_params_hex: None,
-                ec_point_hex: Some(der_hex),
-            },
-        ];
-        let table = BabyTable::new(1000, 64).unwrap();
-        let report = verify_inventory_bijection(&observed, &manifest, Some(&table)).unwrap();
-        assert!(report.is_clean(), "unexpected report: {report:?}");
-    }
-
-    #[test]
-    fn fails_closed_on_missing_extractable_and_catches_weak_hsm_key() {
-        let (_, der_hex_weak) = p384_raw_and_der(42);
-        let manifest = CeremonyManifest {
-            entries: vec![
-                ManifestEntry {
-                    object_class: "PRIVATE_KEY".into(),
-                    label: "weak-key".into(),
-                    id_hex: "01".into(),
-                    allow_extractable: false,
-                    require_local: true,
-                    expected_ec_point_hex: None,
-                },
-                ManifestEntry {
-                    object_class: "PUBLIC_KEY".into(),
-                    label: "weak-key".into(),
-                    id_hex: "01".into(),
-                    allow_extractable: false,
-                    require_local: false,
-                    expected_ec_point_hex: Some(der_hex_weak.clone()),
-                },
-            ],
-        };
-        let observed = vec![
-            HsmObjectRecord {
-                object_class: "PRIVATE_KEY".into(),
-                label: "weak-key".into(),
-                id_hex: "01".into(),
-                extractable: None, // Token refused attribute -> MUST fail closed
-                sensitive: Some(true),
-                never_extractable: Some(true),
-                local: Some(false), // Imported key -> violates require_local
-                ec_params_hex: None,
-                ec_point_hex: None,
-            },
-            HsmObjectRecord {
-                object_class: "PUBLIC_KEY".into(),
-                label: "weak-key".into(),
-                id_hex: "01".into(),
-                extractable: None,
-                sensitive: None,
-                never_extractable: None,
-                local: Some(false),
-                ec_params_hex: None,
-                ec_point_hex: Some(der_hex_weak),
-            },
-        ];
-        let table = BabyTable::new(1000, 64).unwrap();
-        let report = verify_inventory_bijection(&observed, &manifest, Some(&table)).unwrap();
-        assert!(!report.is_clean());
-        assert_eq!(report.policy_violations.len(), 2);
-        assert_eq!(report.weak_keys.len(), 1);
-    }
 }

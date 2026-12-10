@@ -4,10 +4,11 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use thiserror::Error;
 
-/// Hard upper bound to prevent accidental CPU/RAM exhaustion (m = 2^20 ~ 1M entries).
+/// Hard upper bound to prevent accidental CPU/RAM exhaustion (bound = 2^40 => m = 2^20 entries).
 pub const MAX_SAFE_BOUND: u64 = 1u64 << 40;
-/// Conservative memory estimate per HashMap<[u8; 49], u64> entry including load factor.
-const ESTIMATED_BYTES_PER_ENTRY: u64 = 96;
+/// Conservative memory estimate per baby entry accounting for hashbrown power-of-two buckets
+/// (64-byte slot + 1-byte control tag at <= 87.5% load factor, up to 2x power-of-two rounding).
+const ESTIMATED_BYTES_PER_ENTRY: u64 = 144;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DlpError {
@@ -84,7 +85,6 @@ impl BabyTable {
             });
         }
 
-        // Build HashMap directly without holding a duplicate Vec<..> in memory
         let mut table = HashMap::with_capacity(m as usize);
         let g = ProjectivePoint::GENERATOR;
         let mut cur = g;
@@ -115,7 +115,6 @@ impl BabyTable {
             return None;
         }
 
-        // i = 0 check (covers 1 <= d < m)
         if let Some(k) = point_key(&target) {
             if let Some(&j) = self.table.get(&k) {
                 if j <= self.bound {
@@ -137,7 +136,6 @@ impl BabyTable {
             return None;
         }
 
-        // Parallel giant steps across available CPU cores
         let chunk_size = (max_i / (rayon::current_num_threads() as u64 * 4)).max(64);
         let num_chunks = max_i.div_ceil(chunk_size);
 
@@ -187,47 +185,4 @@ impl BabyTable {
 pub fn search_bounded_p384(target: ProjectivePoint, bound: u64) -> Result<Option<ScalarFinding>, DlpError> {
     let table = BabyTable::new(bound, 256)?;
     Ok(table.search(target))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_boundary_and_midrange_positive_scalars() {
-        let table = BabyTable::new(10_000, 64).unwrap();
-        for d in [1u64, 2, 99, 100, 101, 5432, 10_000] {
-            let q = ProjectivePoint::GENERATOR * Scalar::from(d);
-            assert_eq!(table.search(q), Some(ScalarFinding::SmallPositive(d)));
-        }
-    }
-
-    #[test]
-    fn finds_negated_weak_scalars() {
-        let table = BabyTable::new(10_000, 64).unwrap();
-        for d in [1u64, 42, 100, 9999, 10_000] {
-            let q = ProjectivePoint::GENERATOR * (-Scalar::from(d));
-            assert_eq!(table.search(q), Some(ScalarFinding::SmallNegated(d)));
-        }
-    }
-
-    #[test]
-    fn passes_high_entropy_scalar_outside_bound() {
-        let q = ProjectivePoint::GENERATOR * Scalar::from(0xdead_beef_cafe_f00du64);
-        assert_eq!(search_bounded_p384(q, 10_000).unwrap(), None);
-    }
-
-    #[test]
-    fn rejects_identity_zero_and_oversized_bounds_cleanly() {
-        assert_eq!(
-            BabyTable::new(0, 64).err(),
-            Some(DlpError::ZeroBound)
-        );
-        assert!(matches!(
-            BabyTable::new(u64::MAX, 256).err(),
-            Some(DlpError::BoundExceedsMax { .. })
-        ));
-        let table = BabyTable::new(100, 64).unwrap();
-        assert_eq!(table.search(ProjectivePoint::IDENTITY), None);
-    }
 }

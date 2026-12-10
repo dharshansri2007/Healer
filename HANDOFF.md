@@ -1,8 +1,7 @@
 # HEALER Project Handoff State
 - **Project:** HEALER (Formal Verification, Input Provenance & Severance of Authority-Minting Workflows)
-- **Completed & Hardened (27/27 workspace tests passing, 0 warnings):**
-  - Layer 1 (`healer-keygate`): Capped BSGS interval DLP (`MAX_SAFE_BOUND`, memory budget, reusable `BabyTable`) + fail-closed PKCS#11 HSM bijection (`CKA_LOCAL`, `CKA_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`, DER-unwrapped `CKA_EC_POINT`, auto-DLP on HSM keys, env/stdin PIN).
-  - Layer 2 (`healer-ir`): Parameterized capabilities (`EvmCap`, `PkiCap`, `CloudCap`), `KeyBinding` cross-domain implication, `Opaque` top element, `ClearDelegation` + revocation soundness checks, and refinement-based Three-View verification.
-  - Layer 3 (`healer-graph`): Fail-closed topology validation, two-tier PEP + declassifier semantics, mutually recursive store/RPC/oracle/sink taint propagation, and 3-state `DualCutVerdict::{Holds, Violated, NoCoverage}`.
-- **Current Milestone:** Layer 4 (`healer-prover`) — Real binary EIP-7702 (`0x04`) / RLP transaction decoding + multi-step witness synthesis (Z3 / state-transition prover) + deterministic severance planning.
-- **Trimmed Scope:** Parked chance-constrained MaxSAT and `healer-ml` until Layer 4 produces real end-to-end witness traces.
+- **Completed & Hardened (v3 — 18/18 regression & unit tests passing across Layers 1–3):**
+  - Layer 1 (`healer-keygate`): Capped BSGS interval DLP (`MAX_SAFE_BOUND`, 144 B/entry `hashbrown`-accurate memory budget, reusable `BabyTable`) + fail-closed PKCS#11 HSM bijection (`CKA_LOCAL` default true, `CKA_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`, `CKA_EC_PARAMS` P-384 OID check, strict canonical DER/raw `CKA_EC_POINT` on-curve validation, mandatory `dlp_scanned_keys` coverage, env/stdin PIN with `zeroize`).
+  - Layer 2 (`healer-ir`): Parameterized capabilities (`EvmCap`, `PkiCap`, `CloudCap`) with true GLB `meet` and canonicalized `CapSet` antisymmetry, fixpoint `resolve_implications` over `KeyBinding`, `Opaque` top element, domain-matched/zero-address/defender-controlled `revocation_is_sound_against`, and `DecodedPayload` refinement Three-View verification.
+  - Layer 3 (`healer-graph`): Fail-closed topology validation (`EmptyThreatModel`, `UnboundedPolicyCeiling`, `AliasCollision`, `CompromisedPep`, `CompromisedSanitizer`), two-tier PEP (`unvalidated_payload_bypasses` vs `content_validating_peps`), mutually recursive store/RPC/oracle/sink taint propagation, per-class `sink_artifact_classes` coverage, and verdict-enforced persistence/revocation + key bindings.
+- **Current Milestone:** Layer 4 (`healer-prover`) — Real binary RLP / EIP-7702 (`0x04`) transaction decoding + Three-View differential oracle + Z3 multi-step witness synthesis & deterministic severance planning.

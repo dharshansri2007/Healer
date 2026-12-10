@@ -1,89 +1,155 @@
 use healer_ir::{artifact::*, codec::*, lattice::*};
+use std::collections::BTreeSet;
 
-// Kills Claude's lattice_contractcall_hides_token_approve PoC:
-// A narrowed ContractCall ceiling (specific selector) MUST reject both TokenApprove
-// and wildcard-selector ContractCall.
-#[test]
-fn kills_contract_call_hiding_token_approve() {
-    let narrow_ceiling = AuthLattice::evm_only([EvmCap::ContractCall {
-        target: Some("0xRouter".into()),
-        selector: Some("0x38ed1739".into()), // swapExactTokensForTokens only
-    }]);
-
-    let approve = AuthLattice::evm_only([EvmCap::TokenApprove {
-        token: Some("0xUSDC".into()),
-        spender: Some("0xAttacker".into()),
-        max_amount: None,
-    }]);
-    let wildcard_call = AuthLattice::evm_only([EvmCap::ContractCall {
-        target: Some("0xRouter".into()),
-        selector: None,
-    }]);
-
-    assert!(!approve.leq(&narrow_ceiling));
-    assert!(!wildcard_call.leq(&narrow_ceiling));
-}
-
-// Kills Claude's lattice_cannot_express_kms_sign_implies_evm_authority PoC
-#[test]
-fn kills_kms_sign_cross_domain_blindspot() {
-    let bindings = vec![KeyBinding {
-        key_arn: "arn:aws:kms:ap-south-1:999:key/ca-and-evm".into(),
-        may_sign: AuthLattice::evm_only([EvmCap::NativeTransfer {
-            to: None,
-            max_wei: None,
-        }]),
-    }];
-    let kms_only = AuthLattice::cloud_only([CloudCap::KmsSign {
-        key_arn: Some("arn:aws:kms:ap-south-1:999:key/ca-and-evm".into()),
-    }]);
-    let restricted_evm = AuthLattice::evm_only([EvmCap::NativeTransfer {
-        to: Some("0xTreasury".into()),
-        max_wei: Some(1000),
-    }]);
-
-    assert!(!kms_only.resolve_implications(&bindings).leq(&restricted_evm));
-}
-
-// Verifies refinement catches policy under-approximation while allowing safe narrowing
-#[test]
-fn refinement_distinguishes_safe_narrowing_from_escalation() {
-    struct FixedDecoder(SignableArtifact);
-    impl ArtifactDecoder for FixedDecoder {
-        fn name(&self) -> &'static str {
-            "fixed"
-        }
-        fn decode(&self, _raw: &[u8]) -> Result<SignableArtifact, String> {
-            Ok(self.0.clone())
-        }
+fn nt(to: Option<&str>, max: Option<u128>) -> EvmCap {
+    EvmCap::NativeTransfer {
+        to: to.map(String::from),
+        max_wei: max,
     }
+}
 
-    let make = |max_wei: Option<u128>| SignableArtifact {
-        artifact_id: "id".into(),
-        issuer_key_id: "k".into(),
-        granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer {
-            to: Some("0xVault".into()),
-            max_wei,
+struct Fixed(DecodedPayload);
+impl ArtifactDecoder for Fixed {
+    fn name(&self) -> &'static str {
+        "fixed"
+    }
+    fn decode(&self, _: &[u8]) -> Result<DecodedPayload, String> {
+        Ok(self.0.clone())
+    }
+}
+
+// Kills v2 I1: resolve_implications is order-independent fixpoint
+#[test]
+fn kills_i1_order_dependent_key_bindings() {
+    let (a, b) = ("arn:key/A".to_string(), "arn:key/B".to_string());
+    let bind_a = KeyBinding {
+        key_arn: a.clone(),
+        may_sign: AuthLattice::cloud_only([CloudCap::KmsSign {
+            key_arn: Some(b.clone()),
         }]),
+    };
+    let bind_b = KeyBinding {
+        key_arn: b.clone(),
+        may_sign: AuthLattice::evm_only([nt(None, None)]),
+    };
+    let holder = AuthLattice::cloud_only([CloudCap::KmsSign { key_arn: Some(a) }]);
+    let ceiling = AuthLattice::cloud_only([CloudCap::KmsSign { key_arn: None }]);
+
+    assert!(!holder
+        .resolve_implications(&[bind_a.clone(), bind_b.clone()])
+        .leq(&ceiling));
+    assert!(!holder
+        .resolve_implications(&[bind_b, bind_a])
+        .leq(&ceiling));
+}
+
+// Kills v2 I2: true GLB meet and canonical equality (antisymmetry)
+#[test]
+fn kills_i2_meet_glb_and_antisymmetry() {
+    let a = AuthLattice::evm_only([nt(None, Some(100))]);
+    let b = AuthLattice::evm_only([nt(Some("0xV"), None)]);
+    let c = AuthLattice::evm_only([nt(Some("0xV"), Some(100))]);
+    let m = a.meet(&b);
+    assert!(c.leq(&m) && m.leq(&c) && m == c);
+
+    let x = AuthLattice::evm_only([nt(Some("0xV"), Some(100))]);
+    let y = AuthLattice::evm_only([nt(Some("0xV"), Some(100)), nt(Some("0xV"), Some(50))]);
+    assert!(x.leq(&y) && y.leq(&x) && x == y);
+}
+
+// Kills v2 I4: strict zero-address, domain-matching, non-empty & non-untrusted authority
+#[test]
+fn kills_i4_shallow_revocation_soundness() {
+    let untrusted = BTreeSet::from(["attacker-key".to_string()]);
+    let base = SignableArtifact {
+        artifact_id: "a".into(),
+        issuer_key_id: "k".into(),
+        granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation {
+            delegate: Some("0xSweeper".into()),
+            chain_id: Some(0),
+        }]),
+        persistence: PersistenceClass::PersistentState,
+        replay_scope: ReplayScope::CrossDomainWildcard,
+        revocation: RevocationMechanism::ClearDelegation {
+            target_address: "0xAttackerSweeper2".into(),
+        },
+        revocation_authority: Some("attacker-key".into()),
+    };
+    assert!(!base.revocation_is_sound_against(&untrusted, &[]));
+
+    let mismatch = SignableArtifact {
+        revocation: RevocationMechanism::CrlOrOcsp,
+        revocation_authority: Some("defender".into()),
+        ..base.clone()
+    };
+    assert!(!mismatch.revocation_is_sound_against(&untrusted, &[]));
+
+    let empty_auth = SignableArtifact {
+        revocation: RevocationMechanism::ClearDelegation {
+            target_address: ZERO_ADDRESS.into(),
+        },
+        revocation_authority: Some(String::new()),
+        ..base
+    };
+    assert!(!empty_auth.revocation_is_sound_against(&untrusted, &[]));
+}
+
+// Kills v2 I5 & I6: persistence refinement, canonical semantic eq, and revocation check
+#[test]
+fn kills_i5_and_i6_three_view_refinement_and_revocation() {
+    let auth = AuthLattice::evm_only([nt(Some("0xV"), Some(100))]);
+    let p = Fixed(DecodedPayload {
+        granted_authority: auth.clone(),
+        persistence: PersistenceClass::BearerWindow {
+            valid_until_epoch: None,
+            replayable_nonces: 5,
+        },
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::NonceSweep,
+    });
+    let sv = Fixed(DecodedPayload {
+        granted_authority: auth.clone(),
+        persistence: PersistenceClass::AtomicImmediate,
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::NonceSweep,
+    });
+    let v = verify_three_view_refinement(b"x", &p, &sv, &sv, false);
+    assert!(v.is_safe());
+    assert!(matches!(v, EquivalenceVerdict::SafeRefinement { .. }));
+
+    // Redundant narrower cap must NOT cause SignerVerifierDivergence
+    let redundant = AuthLattice::evm_only([nt(Some("0xV"), Some(100)), nt(Some("0xV"), Some(50))]);
+    let s1 = Fixed(DecodedPayload {
+        granted_authority: auth.clone(),
+        persistence: PersistenceClass::AtomicImmediate,
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::None,
+    });
+    let v1 = Fixed(DecodedPayload {
+        granted_authority: redundant,
+        persistence: PersistenceClass::AtomicImmediate,
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::None,
+    });
+    assert!(matches!(
+        verify_three_view_refinement(b"x", &s1, &s1, &v1, false),
+        EquivalenceVerdict::Equivalent(_)
+    ));
+
+    // Disagreement on revocation MUST be flagged (I6)
+    let p_rev = Fixed(DecodedPayload {
+        granted_authority: auth.clone(),
         persistence: PersistenceClass::SingleUseBearer { nonce: Some(1) },
         replay_scope: ReplayScope::Scoped("1".into()),
         revocation: RevocationMechanism::NonceSweep,
-        revocation_authority: Some("k".into()),
-    };
-
-    // Safe refinement: policy permits up to 1000, signer/verifier execute 500
-    let p_wide = FixedDecoder(make(Some(1000)));
-    let s_narrow = FixedDecoder(make(Some(500)));
-    let v_narrow = FixedDecoder(make(Some(500)));
-    let ok = verify_three_view_refinement(b"x", &p_wide, &s_narrow, &v_narrow, false);
-    assert!(ok.is_safe());
-    assert!(matches!(ok, EquivalenceVerdict::SafeRefinement { .. }));
-
-    // Critical escalation: policy thinks max is 500, signer/verifier execute unbounded
-    let p_narrow = FixedDecoder(make(Some(500)));
-    let s_unbounded = FixedDecoder(make(None));
-    let v_unbounded = FixedDecoder(make(None));
-    let bad = verify_three_view_refinement(b"x", &p_narrow, &s_unbounded, &v_unbounded, false);
+    });
+    let sv_no_rev = Fixed(DecodedPayload {
+        granted_authority: auth,
+        persistence: PersistenceClass::SingleUseBearer { nonce: Some(1) },
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::None,
+    });
+    let bad = verify_three_view_refinement(b"x", &p_rev, &sv_no_rev, &sv_no_rev, false);
     assert!(!bad.is_safe());
     assert!(matches!(
         bad,

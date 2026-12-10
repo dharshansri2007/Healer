@@ -11,6 +11,7 @@ use std::{
     process::ExitCode,
     time::Instant,
 };
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
@@ -82,21 +83,22 @@ enum Commands {
     },
 }
 
-fn load_pin(pin_env: &str, pin_stdin: bool) -> Result<String, String> {
+fn load_pin(pin_env: &str, pin_stdin: bool) -> Result<Zeroizing<String>, String> {
     if pin_stdin {
-        let mut buf = String::new();
+        let mut buf = Zeroizing::new(String::new());
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("failed to read PIN from stdin: {e}"))?;
-        let trimmed = buf.trim().to_string();
+        let trimmed = Zeroizing::new(buf.trim().to_string());
         if trimmed.is_empty() {
             return Err("PIN read from stdin was empty".into());
         }
         Ok(trimmed)
     } else {
-        env::var(pin_env).map_err(|_| {
+        let raw = env::var(pin_env).map_err(|_| {
             format!("HSM PIN not set in env var '{pin_env}' (or pass --pin-stdin)")
-        })
+        })?;
+        Ok(Zeroizing::new(raw))
     }
 }
 
@@ -161,7 +163,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            match read_pkcs11_inventory(&module, &token, &pin) {
+            match read_pkcs11_inventory(&module, &token, pin) {
                 Ok(records) => {
                     println!("{}", serde_json::to_string_pretty(&records).unwrap());
                     ExitCode::SUCCESS
@@ -209,13 +211,16 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            match read_pkcs11_inventory(&module, &token, &pin) {
+            match read_pkcs11_inventory(&module, &token, pin) {
                 Ok(records) => {
                     match verify_inventory_bijection(&records, &parsed_manifest, Some(&dlp_table)) {
                         Ok(report) => {
                             println!("{}", serde_json::to_string_pretty(&report).unwrap());
                             if report.is_clean() {
-                                println!("[PASS] HSM inventory matches manifest 1-to-1 and passed DLP scan.");
+                                println!(
+                                    "[PASS] HSM inventory matches manifest 1-to-1 and passed DLP scan ({} keys scanned).",
+                                    report.dlp_scanned_keys
+                                );
                                 ExitCode::SUCCESS
                             } else {
                                 println!("[FAIL] HSM ceremony audit violated.");

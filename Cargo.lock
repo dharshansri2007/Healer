@@ -560,7 +560,12 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "zeroize",
 ]
+
+[[package]]
+name = "healer-prover"
+version = "0.1.0"
 
 [[package]]
 name = "heck"
