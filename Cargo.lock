@@ -535,6 +535,7 @@ dependencies = [
  "clap",
  "healer-graph",
  "healer-ir",
+ "healer-ml",
  "healer-prover",
  "hex",
  "serde",
@@ -574,6 +575,17 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "healer-ml"
+version = "0.1.0"
+dependencies = [
+ "healer-graph",
+ "healer-prover",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

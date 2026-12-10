@@ -1,0 +1,30 @@
+{
+  "version": "healer-ml-triage-v1",
+  "feature_names": [
+    "is_0x04_setcode",
+    "is_0x05_auth_magic",
+    "strict_accepted",
+    "acceptance_mismatch",
+    "policy_under_approximation",
+    "is_persistent_state",
+    "is_cross_chain_wildcard",
+    "graph_bypass_count_norm",
+    "authority_or_persistence_violation_norm",
+    "z3_witness_found"
+  ],
+  "weights": [
+    -0.7990343892832467,
+    -1.4187652841812364,
+    1.8998490205564071,
+    6.52048855696675,
+    1.733831092345267,
+    0.9030897045745891,
+    1.1119533570928801,
+    2.871634886587262,
+    3.8406943530681814,
+    2.2219762730079773
+  ],
+  "bias": -3.1201139349215947,
+  "training_samples": 1984,
+  "validation_accuracy": 1.0
+}

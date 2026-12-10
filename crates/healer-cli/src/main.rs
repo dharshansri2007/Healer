@@ -3,8 +3,12 @@ mod fuzzer;
 use clap::{Parser, Subcommand};
 use healer_graph::dual_cut::{DualCutVerdict, SinkArtifact, WorkflowGraph};
 use healer_ir::codec::verify_three_view_refinement;
+use healer_ml::{
+    brief::{generate_advisory_triage, AdvisoryTriageReport},
+    model::{train_from_jsonl, TriageModel},
+};
 use healer_prover::{
-    bmc::{verify_workflow_end_to_end, BmcPolicy, BmcVerdict, CandidateAction},
+    bmc::{verify_workflow_end_to_end, BmcPolicy, BmcVerdict, CandidateAction, FullVerificationReport},
     evm_codec::{NaiveLegacyPolicyDecoder, StrictEvmTxDecoder},
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +52,22 @@ enum Commands {
         #[arg(long)]
         out_dataset: Option<PathBuf>,
     },
+    /// Train the Layer 6 (healer-ml) non-decisional triage model from a fuzz-rlp JSONL dataset
+    TrainTriage {
+        #[arg(long)]
+        dataset: PathBuf,
+
+        #[arg(long, default_value = "models/triage_weights.json")]
+        out_model: PathBuf,
+    },
+    /// Run Layers 3+4 formal verification plus Layer 6 advisory ML triage & incident brief
+    Triage {
+        #[arg(long)]
+        workflow: PathBuf,
+
+        #[arg(long, default_value = "models/triage_weights.json")]
+        model: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -61,22 +81,26 @@ struct WorkflowBundle {
     bmc_policy: BmcPolicy,
 }
 
+#[derive(Debug, Serialize)]
+struct FullTriageOutput {
+    formal_verification: FullVerificationReport,
+    layer6_advisory_triage: AdvisoryTriageReport,
+}
+
+fn load_bundle(path: &PathBuf) -> Result<WorkflowBundle, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid workflow bundle JSON: {e}"))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Verify { workflow } => {
-            let raw = match fs::read_to_string(&workflow) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[ERROR] Failed to read {}: {e}", workflow.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let bundle: WorkflowBundle = match serde_json::from_str(&raw) {
+            let bundle = match load_bundle(&workflow) {
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!("[ERROR] Invalid workflow bundle JSON: {e}");
+                    eprintln!("[ERROR] {e}");
                     return ExitCode::from(2);
                 }
             };
@@ -178,6 +202,99 @@ fn main() -> ExitCode {
                     summary.iterations, summary.differentials_found
                 );
                 ExitCode::SUCCESS
+            }
+        }
+        Commands::TrainTriage { dataset, out_model } => {
+            let raw = match fs::read_to_string(&dataset) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[ERROR] Failed to read dataset {}: {e}", dataset.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let trained = match train_from_jsonl(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[ERROR] Training failed: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Some(parent) = out_model.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = fs::write(&out_model, serde_json::to_string_pretty(&trained).unwrap()) {
+                eprintln!("[ERROR] Failed to save model {}: {e}", out_model.display());
+                return ExitCode::from(2);
+            }
+            println!(
+                "[PASS] Trained {} on {} samples (validation accuracy: {:.2}%) -> {}",
+                trained.version,
+                trained.training_samples,
+                trained.validation_accuracy * 100.0,
+                out_model.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Triage { workflow, model } => {
+            let bundle = match load_bundle(&workflow) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let model_raw = match fs::read_to_string(&model) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[ERROR] Failed to read model {}: {e}", model.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let parsed_model: TriageModel = match serde_json::from_str(&model_raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[ERROR] Invalid model JSON: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+
+            match verify_workflow_end_to_end(
+                &bundle.graph,
+                &bundle.sink_artifacts,
+                &bundle.candidate_actions,
+                &bundle.bmc_policy,
+            ) {
+                Ok(report) => {
+                    let advisory = match generate_advisory_triage(&bundle.name, &report, &parsed_model) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("[ERROR] Triage sidecar failed: {e}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    let out = FullTriageOutput {
+                        formal_verification: report,
+                        layer6_advisory_triage: advisory,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+
+                    let graph_ok = out.formal_verification.graph_report.verdict == DualCutVerdict::Holds;
+                    let bmc_ok = matches!(
+                        out.formal_verification.bmc_verdict,
+                        BmcVerdict::SafeUpToBound { .. }
+                    );
+                    if graph_ok && bmc_ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] Verification failed closed: {e}");
+                    ExitCode::from(2)
+                }
             }
         }
     }

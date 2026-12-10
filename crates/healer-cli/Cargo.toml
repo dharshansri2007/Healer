@@ -7,6 +7,7 @@ edition = "2024"
 clap = { version = "4.6.10", features = ["derive"] }
 healer-graph = { version = "0.1.0", path = "../healer-graph" }
 healer-ir = { version = "0.1.0", path = "../healer-ir" }
+healer-ml = { version = "0.1.0", path = "../healer-ml" }
 healer-prover = { version = "0.1.0", path = "../healer-prover" }
 hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }
