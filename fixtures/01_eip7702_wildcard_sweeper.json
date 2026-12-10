@@ -1,0 +1,74 @@
+{
+  "name": "Incident-01: EIP-7702 Cross-Chain Wildcard Sweeper",
+  "description": "Attacker submits type-0x04 SetCode payload with chain_id=0 through an authz-only withdrawal PEP.",
+  "graph": {
+    "untrusted_callers": ["withdrawal_api"],
+    "pep_gates": ["authz_pep"],
+    "content_validating_peps": [],
+    "sanitizers": [],
+    "sanitizer_authorities": {},
+    "sign_sinks": ["mpc_hsm_signer"],
+    "sink_policies": {
+      "mpc_hsm_signer": {
+        "evm": { "Finite": [{ "NativeTransfer": { "to": null, "max_wei": 1000000000000000000 } }] },
+        "pki": { "Finite": [] },
+        "cloud": { "Finite": [] },
+        "opaque": false
+      }
+    },
+    "sink_artifact_classes": {
+      "mpc_hsm_signer": ["eip7702_setcode"]
+    },
+    "key_bindings": [],
+    "control_edges": [
+      ["withdrawal_api", "authz_pep"],
+      ["authz_pep", "mpc_hsm_signer"]
+    ],
+    "write_edges": [],
+    "read_edges": []
+  },
+  "sink_artifacts": [
+    {
+      "sink": "mpc_hsm_signer",
+      "artifact_class": "eip7702_setcode",
+      "artifact": {
+        "artifact_id": "tx-0x04-wildcard-sweeper",
+        "issuer_key_id": "hot-eoa-01",
+        "granted_authority": {
+          "evm": { "Finite": [{ "CodeDelegation": { "delegate": "0xdededededededededededededededededededede", "chain_id": null } }] },
+          "pki": { "Finite": [] },
+          "cloud": { "Finite": [] },
+          "opaque": false
+        },
+        "persistence": "PersistentState",
+        "replay_scope": "CrossDomainWildcard",
+        "revocation": "None",
+        "revocation_authority": null
+      }
+    }
+  ],
+  "candidate_actions": [
+    {
+      "id": "mint-0x04-wildcard-sweeper",
+      "payload": {
+        "granted_authority": {
+          "evm": { "Finite": [{ "CodeDelegation": { "delegate": "0xdededededededededededededededededededede", "chain_id": null } }] },
+          "pki": { "Finite": [] },
+          "cloud": { "Finite": [] },
+          "opaque": false
+        },
+        "persistence": "PersistentState",
+        "replay_scope": "CrossDomainWildcard",
+        "revocation": {
+          "ClearDelegation": { "target_address": "0x0000000000000000000000000000000000000000" }
+        }
+      },
+      "is_clear_delegation": false
+    }
+  ],
+  "bmc_policy": {
+    "max_cumulative_wei": 1000000000000000000,
+    "forbid_persistent_delegation": true,
+    "max_steps": 2
+  }
+}

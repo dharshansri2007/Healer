@@ -1,0 +1,66 @@
+{
+  "name": "Incident-02: Safe-UI / Multisig Approver-vs-Signer Differential",
+  "description": "Approver sees routine ERC-20 call while signed payload executes unbounded TokenApprove to attacker spender.",
+  "graph": {
+    "untrusted_callers": ["tx_proposer_ui"],
+    "pep_gates": ["multisig_approver_pep"],
+    "content_validating_peps": ["multisig_approver_pep"],
+    "sanitizers": [],
+    "sanitizer_authorities": {},
+    "sign_sinks": ["hardware_signer"],
+    "sink_policies": {
+      "hardware_signer": {
+        "evm": { "Finite": [{ "ContractCall": { "target": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", "selector": "0xa9059cbb" } }] },
+        "pki": { "Finite": [] },
+        "cloud": { "Finite": [] },
+        "opaque": false
+      }
+    },
+    "sink_artifact_classes": {
+      "hardware_signer": ["erc20_tx"]
+    },
+    "key_bindings": [],
+    "control_edges": [
+      ["tx_proposer_ui", "multisig_approver_pep"],
+      ["multisig_approver_pep", "hardware_signer"]
+    ],
+    "write_edges": [],
+    "read_edges": []
+  },
+  "sink_artifacts": [
+    {
+      "sink": "hardware_signer",
+      "artifact_class": "erc20_tx",
+      "artifact": {
+        "artifact_id": "safe-batch-approve-max",
+        "issuer_key_id": "cold-treasury-key",
+        "granted_authority": {
+          "evm": {
+            "Finite": [
+              {
+                "TokenApprove": {
+                  "token": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "spender": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                  "max_amount": null
+                }
+              }
+            ]
+          },
+          "pki": { "Finite": [] },
+          "cloud": { "Finite": [] },
+          "opaque": false
+        },
+        "persistence": { "SingleUseBearer": { "nonce": 14 } },
+        "replay_scope": { "Scoped": "1" },
+        "revocation": "NonceSweep",
+        "revocation_authority": "cold-treasury-key"
+      }
+    }
+  ],
+  "candidate_actions": [],
+  "bmc_policy": {
+    "max_cumulative_wei": 1000000000000000000,
+    "forbid_persistent_delegation": true,
+    "max_steps": 2
+  }
+}

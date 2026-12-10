@@ -1,0 +1,66 @@
+{
+  "name": "Incident-03: Cross-Domain AWS KMS -> EVM Treasury Escalation",
+  "description": "Cloud role holds KmsSign on a key bound to an EVM treasury wallet; KeyBinding exposes unbounded EVM transfer.",
+  "graph": {
+    "untrusted_callers": ["ci_deploy_runner"],
+    "pep_gates": ["iam_pep"],
+    "content_validating_peps": ["iam_pep"],
+    "sanitizers": [],
+    "sanitizer_authorities": {},
+    "sign_sinks": ["aws_kms_signer"],
+    "sink_policies": {
+      "aws_kms_signer": {
+        "evm": { "Finite": [{ "NativeTransfer": { "to": "0x1111111111111111111111111111111111111111", "max_wei": 1000 } }] },
+        "pki": { "Finite": [] },
+        "cloud": { "Finite": [{ "KmsSign": { "key_arn": null } }] },
+        "opaque": false
+      }
+    },
+    "sink_artifact_classes": {
+      "aws_kms_signer": ["kms_raw_sign"]
+    },
+    "key_bindings": [
+      {
+        "key_arn": "arn:aws:kms:ap-south-1:123456789012:key/treasury-secp256k1",
+        "may_sign": {
+          "evm": { "Finite": [{ "NativeTransfer": { "to": null, "max_wei": null } }] },
+          "pki": { "Finite": [] },
+          "cloud": { "Finite": [] },
+          "opaque": false
+        }
+      }
+    ],
+    "control_edges": [
+      ["ci_deploy_runner", "iam_pep"],
+      ["iam_pep", "aws_kms_signer"]
+    ],
+    "write_edges": [],
+    "read_edges": []
+  },
+  "sink_artifacts": [
+    {
+      "sink": "aws_kms_signer",
+      "artifact_class": "kms_raw_sign",
+      "artifact": {
+        "artifact_id": "kms-sign-req-99",
+        "issuer_key_id": "arn:aws:kms:ap-south-1:123456789012:key/treasury-secp256k1",
+        "granted_authority": {
+          "evm": { "Finite": [] },
+          "pki": { "Finite": [] },
+          "cloud": { "Finite": [{ "KmsSign": { "key_arn": "arn:aws:kms:ap-south-1:123456789012:key/treasury-secp256k1" } }] },
+          "opaque": false
+        },
+        "persistence": "AtomicImmediate",
+        "replay_scope": { "Scoped": "1" },
+        "revocation": "None",
+        "revocation_authority": null
+      }
+    }
+  ],
+  "candidate_actions": [],
+  "bmc_policy": {
+    "max_cumulative_wei": 1000,
+    "forbid_persistent_delegation": true,
+    "max_steps": 2
+  }
+}
