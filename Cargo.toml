@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/healer-keygate",
     "crates/healer-ir",
+    "crates/healer-graph",
 ]
