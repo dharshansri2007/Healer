@@ -330,6 +330,9 @@ fn decode_calldata_cap(to: Option<String>, data: &[u8]) -> Option<EvmCap> {
     if data.is_empty() {
         return None;
     }
+    if to.is_none() {
+        return Some(EvmCap::ContractDeploy);
+    }
     if data.len() < 4 {
         return Some(EvmCap::ContractCall {
             target: to,
@@ -374,13 +377,102 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
     }
 
     fn decode(&self, raw: &[u8]) -> Result<DecodedPayload, String> {
-        let (&tx_type, rest) = raw
-            .split_first()
-            .ok_or_else(|| "empty EVM transaction payload".to_string())?;
+        let &first = raw.first().ok_or_else(|| "empty EVM transaction payload".to_string())?;
+        if first >= 0xc0 {
+            // Legacy (type 0) RLP transaction: [nonce, gas_price, gas, to, value, data, (v, r, s)?]
+            let top = decode_rlp(raw).map_err(|e| e.to_string())?;
+            let fields = top.as_list()?;
+            if fields.len() != 6 && fields.len() != 9 {
+                return Err(format!("invalid legacy tx field count: {}", fields.len()));
+            }
+            let nonce = fields[0].as_u64()?;
+            let _gas_price = fields[1].as_u128_capped()?;
+            let _gas = fields[2].as_u64()?;
+            let to = fields[3].as_address()?;
+            let value = fields[4].as_u128_capped()?;
+            let data = fields[5].as_bytes()?;
+            let scope = if fields.len() == 9 {
+                let v = fields[6].as_u64()?;
+                if v >= 35 {
+                    ReplayScope::Scoped(((v - 35) / 2).to_string())
+                } else {
+                    ReplayScope::CrossDomainWildcard // pre-EIP-155 replayable across chains
+                }
+            } else {
+                ReplayScope::CrossDomainWildcard
+            };
+            let mut caps = Vec::new();
+            if value != Some(0) {
+                caps.push(EvmCap::NativeTransfer { to: to.clone(), max_wei: value });
+            }
+            if let Some(c) = decode_calldata_cap(to, data) {
+                caps.push(c);
+            }
+            return Ok(DecodedPayload {
+                granted_authority: AuthLattice::evm_only(caps),
+                persistence: PersistenceClass::SingleUseBearer { nonce: Some(nonce) },
+                replay_scope: scope,
+                revocation: RevocationMechanism::NonceSweep,
+            });
+        }
+        let (tx_type, rest) = (first, &raw[1..]);
         let top = decode_rlp(rest).map_err(|e| e.to_string())?;
         let fields = top.as_list()?;
 
         match tx_type {
+            0x01 => {
+                // EIP-2930: [chain_id, nonce, gas_price, gas, to, value, data, access_list, (y, r, s)?]
+                if fields.len() != 8 && fields.len() != 11 {
+                    return Err(format!("invalid 0x01 field count: {}", fields.len()));
+                }
+                let chain_id = fields[0].as_u256_str()?;
+                if chain_id == "0" { return Err("0x01 requires non-zero chain_id".into()); }
+                let nonce = fields[1].as_u64()?;
+                let _gp = fields[2].as_u128_capped()?;
+                let _gas = fields[3].as_u64()?;
+                let to = fields[4].as_address()?;
+                let value = fields[5].as_u128_capped()?;
+                let data = fields[6].as_bytes()?;
+                validate_access_list(&fields[7])?;
+                if fields.len() == 11 { validate_sig_tuple(&fields[8], &fields[9], &fields[10])?; }
+                let mut caps = Vec::new();
+                if value != Some(0) { caps.push(EvmCap::NativeTransfer { to: to.clone(), max_wei: value }); }
+                if let Some(c) = decode_calldata_cap(to, data) { caps.push(c); }
+                Ok(DecodedPayload {
+                    granted_authority: AuthLattice::evm_only(caps),
+                    persistence: PersistenceClass::SingleUseBearer { nonce: Some(nonce) },
+                    replay_scope: ReplayScope::Scoped(chain_id),
+                    revocation: RevocationMechanism::NonceSweep,
+                })
+            }
+            0x03 => {
+                // EIP-4844: [chain_id, nonce, max_prio, max_fee, gas, to, value, data, access_list, max_blob_fee, blob_hashes, (y, r, s)?]
+                if fields.len() != 11 && fields.len() != 14 {
+                    return Err(format!("invalid 0x03 field count: {}", fields.len()));
+                }
+                let chain_id = fields[0].as_u256_str()?;
+                if chain_id == "0" { return Err("0x03 requires non-zero chain_id".into()); }
+                let nonce = fields[1].as_u64()?;
+                let _mp = fields[2].as_u128_capped()?;
+                let _mf = fields[3].as_u128_capped()?;
+                let _gas = fields[4].as_u64()?;
+                let to = fields[5].as_address()?.ok_or_else(|| "0x03 forbids empty to".to_string())?;
+                let value = fields[6].as_u128_capped()?;
+                let data = fields[7].as_bytes()?;
+                validate_access_list(&fields[8])?;
+                let _mbf = fields[9].as_u128_capped()?;
+                let _hashes = fields[10].as_list()?;
+                if fields.len() == 14 { validate_sig_tuple(&fields[11], &fields[12], &fields[13])?; }
+                let mut caps = Vec::new();
+                if value != Some(0) { caps.push(EvmCap::NativeTransfer { to: Some(to.clone()), max_wei: value }); }
+                if let Some(c) = decode_calldata_cap(Some(to), data) { caps.push(c); }
+                Ok(DecodedPayload {
+                    granted_authority: AuthLattice::evm_only(caps),
+                    persistence: PersistenceClass::SingleUseBearer { nonce: Some(nonce) },
+                    replay_scope: ReplayScope::Scoped(chain_id),
+                    revocation: RevocationMechanism::NonceSweep,
+                })
+            }
             0x02 => {
                 if fields.len() != 9 && fields.len() != 12 {
                     return Err(format!("invalid 0x02 field count: {}", fields.len()));
@@ -460,29 +552,30 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
 
                 let mut sets_persistent_code = false;
                 let mut cross_chain_wildcard = false;
+                let mut tuple_chains = std::collections::BTreeSet::new();
 
                 for tuple_item in auth_list {
                     let tuple = tuple_item.as_list()?;
-                    if is_signed_wire && tuple.len() != 6 {
-                        return Err("signed wire 0x04 requires 6-element authorization tuples".into());
-                    }
-                    if tuple.len() != 3 && tuple.len() != 6 {
-                        return Err(format!("invalid EIP-7702 tuple length: {}", tuple.len()));
+                    // E1: EIP-7702 authorization_list entries MUST be 6-element signed tuples
+                    if tuple.len() != 6 {
+                        return Err(format!("EIP-7702 authorization_list requires 6-element tuple, got {}", tuple.len()));
                     }
                     let auth_chain_id = tuple[0].as_u256_str()?;
                     let delegate = tuple[1]
                         .as_address()?
                         .ok_or_else(|| "EIP-7702 authorization address must be 20 bytes".to_string())?;
                     let auth_nonce = tuple[2].as_u64()?;
+                    validate_sig_tuple(&tuple[3], &tuple[4], &tuple[5])?;
+
+                    // E3: Per EIP-7702 spec, nonce == u64::MAX is skipped (does not invalidate other tuples)
                     if auth_nonce == u64::MAX {
-                        return Err("EIP-7702 authorization nonce must be < 2^64 - 1".into());
-                    }
-                    if tuple.len() == 6 {
-                        validate_sig_tuple(&tuple[3], &tuple[4], &tuple[5])?;
+                        continue;
                     }
 
                     if auth_chain_id == "0" {
                         cross_chain_wildcard = true;
+                    } else {
+                        tuple_chains.insert(auth_chain_id.clone());
                     }
                     if !delegate.eq_ignore_ascii_case(ZERO_ADDRESS) {
                         sets_persistent_code = true;
@@ -502,8 +595,11 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                 } else {
                     PersistenceClass::SingleUseBearer { nonce: Some(nonce) }
                 };
-                let replay_scope = if cross_chain_wildcard {
+                // E7: Scope reflects tuple chain_id(s), not just outer tx chain_id
+                let replay_scope = if cross_chain_wildcard || tuple_chains.len() > 1 {
                     ReplayScope::CrossDomainWildcard
+                } else if let Some(tc) = tuple_chains.into_iter().next() {
+                    ReplayScope::Scoped(tc)
                 } else {
                     ReplayScope::Scoped(chain_id)
                 };
@@ -654,7 +750,7 @@ mod tests {
     }
 
     fn build_eip7702_tx(auth_chain_id: u64, delegate_byte: u8) -> Vec<u8> {
-        let auth_tuple = RlpItem::List(vec![rlp_u64(auth_chain_id), addr(delegate_byte), rlp_u64(7)]);
+        let auth_tuple = RlpItem::List(vec![rlp_u64(auth_chain_id), addr(delegate_byte), rlp_u64(7), rlp_u64(1), RlpItem::Bytes(vec![0x11; 32]), RlpItem::Bytes(vec![0x22; 32])]);
         let tx = RlpItem::List(vec![
             rlp_u64(1), rlp_u64(42), rlp_u64(1_000_000_000), rlp_u64(2_000_000_000),
             rlp_u64(100_000), addr(0x11), rlp_u64(0), RlpItem::Bytes(Vec::new()),
@@ -737,5 +833,46 @@ mod tests {
         let mut raw04 = vec![0x04];
         raw04.extend_from_slice(&encode_rlp(&tx04));
         assert!(StrictEvmTxDecoder.decode(&raw04).is_err());
+    }
+
+    #[test]
+    fn kills_v4_claude_e1_e3_e5_e6_e7() {
+        // E1: 3-tuple inside 0x04 MUST be rejected
+        let bad3 = RlpItem::List(vec![rlp_u64(1), addr(0xde), rlp_u64(7)]);
+        let tx3 = RlpItem::List(vec![
+            rlp_u64(1), rlp_u64(1), rlp_u64(1), rlp_u64(2), rlp_u64(100_000),
+            addr(0x11), rlp_u64(0), RlpItem::Bytes(vec![]), RlpItem::List(vec![]), RlpItem::List(vec![bad3]),
+        ]);
+        let mut r3 = vec![0x04]; r3.extend(encode_rlp(&tx3));
+        assert!(StrictEvmTxDecoder.decode(&r3).is_err());
+
+        // E3: nonce=u64::MAX tuple is skipped, live second tuple STILL decoded
+        let skip_t = RlpItem::List(vec![rlp_u64(1), addr(0xbb), RlpItem::Bytes(vec![0xff; 8]), rlp_u64(1), RlpItem::Bytes(vec![0x11; 32]), RlpItem::Bytes(vec![0x22; 32])]);
+        let live_t = RlpItem::List(vec![rlp_u64(10), addr(0xde), rlp_u64(8), rlp_u64(1), RlpItem::Bytes(vec![0x11; 32]), RlpItem::Bytes(vec![0x22; 32])]);
+        let tx_mix = RlpItem::List(vec![
+            rlp_u64(1), rlp_u64(1), rlp_u64(1), rlp_u64(2), rlp_u64(100_000),
+            addr(0x11), rlp_u64(0), RlpItem::Bytes(vec![]), RlpItem::List(vec![]), RlpItem::List(vec![skip_t, live_t]),
+        ]);
+        let mut rmix = vec![0x04]; rmix.extend(encode_rlp(&tx_mix));
+        let dec = StrictEvmTxDecoder.decode(&rmix).unwrap();
+        assert_eq!(dec.persistence, PersistenceClass::PersistentState);
+        // E7: tuple chain 10 overrides outer chain 1
+        assert_eq!(dec.replay_scope, ReplayScope::Scoped("10".into()));
+
+        // E5: Legacy, 0x01, and 0x03 decode cleanly instead of RejectedByAll
+        let legacy = encode_rlp(&RlpItem::List(vec![
+            rlp_u64(9), rlp_u64(20_000_000_000), rlp_u64(21_000), addr(0x35), rlp_u64(1000),
+            RlpItem::Bytes(vec![]), rlp_u64(37), RlpItem::Bytes(vec![1; 32]), RlpItem::Bytes(vec![2; 32]),
+        ]));
+        assert!(StrictEvmTxDecoder.decode(&legacy).is_ok());
+
+        // E6: Contract creation (to=empty) emits ContractDeploy
+        let tx_create = RlpItem::List(vec![
+            rlp_u64(1), rlp_u64(1), rlp_u64(1), rlp_u64(2), rlp_u64(500_000),
+            RlpItem::Bytes(vec![]), rlp_u64(0), RlpItem::Bytes(vec![0x60, 0x80, 0x60, 0x40]), RlpItem::List(vec![]),
+        ]);
+        let mut rc = vec![0x02]; rc.extend(encode_rlp(&tx_create));
+        let dc = StrictEvmTxDecoder.decode(&rc).unwrap();
+        assert_eq!(dc.granted_authority, AuthLattice::evm_only([EvmCap::ContractDeploy]));
     }
 }

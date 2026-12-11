@@ -287,7 +287,7 @@ fn main() -> ExitCode {
                     );
                     if graph_ok && bmc_ok {
                         ExitCode::SUCCESS
-                    } else if out.formal_verification.graph_report.verdict == DualCutVerdict::NoCoverage && bmc_ok {
+                    } else if (out.formal_verification.graph_report.verdict == DualCutVerdict::NoCoverage || out.formal_verification.bmc_verdict == BmcVerdict::NoCoverage) && !matches!(out.formal_verification.bmc_verdict, BmcVerdict::WitnessFound(_)) && out.formal_verification.graph_report.verdict != DualCutVerdict::Violated {
                         ExitCode::from(2)
                     } else {
                         ExitCode::from(1)

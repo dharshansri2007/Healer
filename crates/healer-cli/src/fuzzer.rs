@@ -94,6 +94,9 @@ fn build_valid_case(rng: &mut Rng) -> (u8, Vec<u8>) {
                 rlp_u64(auth_chain),
                 addr_item(rng, clear),
                 rlp_u64(rng.range(500)),
+                rlp_u64(1),
+                RlpItem::Bytes(vec![0x11; 32]),
+                RlpItem::Bytes(vec![0x22; 32]),
             ]);
             let tx = RlpItem::List(vec![
                 rlp_u64(1),
@@ -137,7 +140,7 @@ pub fn run_rlp_fuzzer(iterations: usize, seed: u64) -> (FuzzSummary, Vec<FuzzFea
     let mut records = Vec::with_capacity(iterations);
 
     for i in 0..iterations {
-        let (tx_type, mut raw) = build_valid_case(&mut rng);
+        let (mut tx_type, mut raw) = build_valid_case(&mut rng);
         let mut expects_strict_reject = false;
 
         let mutation = match rng.range(7) {
@@ -160,6 +163,7 @@ pub fn run_rlp_fuzzer(iterations: usize, seed: u64) -> (FuzzSummary, Vec<FuzzFea
                     addr_item(&mut rng, false),
                     rlp_u64(1),
                 ]);
+                tx_type = 0x05;
                 raw = vec![0x05];
                 raw.extend_from_slice(&encode_rlp(&bad));
                 expects_strict_reject = true;
@@ -185,6 +189,7 @@ pub fn run_rlp_fuzzer(iterations: usize, seed: u64) -> (FuzzSummary, Vec<FuzzFea
                     RlpItem::List(Vec::new()),
                     RlpItem::List(Vec::new()),
                 ]);
+                tx_type = 0x04;
                 raw = vec![0x04];
                 raw.extend_from_slice(&encode_rlp(&bad));
                 expects_strict_reject = true;

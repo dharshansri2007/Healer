@@ -339,3 +339,55 @@ fn kills_v4_poc1_and_poc2_rpc_taint_partial_top_and_unreachable_sink() {
     assert!(!rep_cold.artifact_escalations.is_empty());
     assert!(!rep_cold.persistence_violations.is_empty());
 }
+
+#[test]
+fn kills_v4_claude_gb_reachable_sanitizer_authority() {
+    use healer_graph::dual_cut::*;
+    use healer_ir::{artifact::*, lattice::*};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let s = |x: &str| x.to_string();
+    let e = |a: &str, b: &str| (s(a), s(b));
+    let ceil = AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1_000) }]);
+    let mut pol = BTreeMap::new();
+    pol.insert(s("hsm_signer"), ceil.clone());
+    let mut cls = BTreeMap::new();
+    cls.insert(s("hsm_signer"), BTreeSet::from([s("eip1559_transfer")]));
+    let mut auth = BTreeMap::new();
+    auth.insert(s("bundle_store"), s("release_ci"));
+
+    let g = WorkflowGraph {
+        untrusted_callers: vec![s("external_api")],
+        pep_gates: vec![s("policy_engine")],
+        content_validating_peps: vec![s("policy_engine")],
+        sanitizers: vec![s("bundle_store")],
+        sanitizer_authorities: auth,
+        sign_sinks: vec![s("hsm_signer")],
+        sink_policies: pol,
+        sink_artifact_classes: cls,
+        control_edges: vec![
+            e("external_api", "policy_engine"),
+            e("policy_engine", "hsm_signer"),
+            e("external_api", "release_ci"),
+        ],
+        write_edges: vec![e("release_ci", "bundle_store")],
+        read_edges: vec![e("policy_engine", "bundle_store")],
+        ..Default::default()
+    };
+    let art = SinkArtifact {
+        sink: s("hsm_signer"),
+        artifact_class: s("eip1559_transfer"),
+        artifact: SignableArtifact {
+            artifact_id: s("ok"),
+            issuer_key_id: s("k"),
+            granted_authority: ceil,
+            persistence: PersistenceClass::SingleUseBearer { nonce: Some(1) },
+            replay_scope: ReplayScope::Scoped(s("1")),
+            revocation: RevocationMechanism::NonceSweep,
+            revocation_authority: Some(s("defender_ops")),
+        },
+    };
+    let r = evaluate_dual_cut(&g, &[art]).unwrap();
+    assert_eq!(r.verdict, DualCutVerdict::Violated);
+    assert!(!r.provenance_bypasses.is_empty());
+}

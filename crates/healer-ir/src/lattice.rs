@@ -201,6 +201,7 @@ pub enum EvmCap {
         delegate: Option<String>,
         chain_id: Option<String>,
     },
+    ContractDeploy,
     NonceInvalidation,
 }
 
@@ -256,6 +257,7 @@ impl Subsumes for EvmCap {
                     chain_id: c2,
                 },
             ) => opt_str_subsumes(d1, d2) && opt_eq_subsumes(c1, c2),
+            (EvmCap::ContractDeploy, EvmCap::ContractDeploy) => true,
             (EvmCap::NonceInvalidation, EvmCap::NonceInvalidation) => true,
             _ => false,
         }
@@ -342,6 +344,7 @@ impl CapMeet for EvmCap {
                 delegate: opt_str_meet(d1, d2)?,
                 chain_id: opt_eq_meet(c1, c2)?,
             }),
+            (EvmCap::ContractDeploy, EvmCap::ContractDeploy) => Some(EvmCap::ContractDeploy),
             (EvmCap::NonceInvalidation, EvmCap::NonceInvalidation) => {
                 Some(EvmCap::NonceInvalidation)
             }

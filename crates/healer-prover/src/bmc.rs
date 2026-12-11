@@ -1,3 +1,4 @@
+pub const MAX_BMC_STEPS: usize = 32;
 use healer_graph::dual_cut::{evaluate_dual_cut, DualCutReport, GraphError, SinkArtifact, WorkflowGraph};
 use healer_ir::{
     artifact::{DecodedPayload, PersistenceClass, ReplayScope, RevocationMechanism, ZERO_ADDRESS},
@@ -17,6 +18,8 @@ pub enum ProverError {
     Graph(#[from] GraphError),
     #[error("max_steps must be >= 1")]
     ZeroSteps,
+    #[error("max_steps ({requested}) exceeds MAX_BMC_STEPS ({max})")]
+    StepBoundExceeded { requested: usize, max: usize },
     #[error("Z3 solver returned Unknown")]
     SolverUnknown,
 }
@@ -28,6 +31,10 @@ pub struct CandidateAction {
     pub payload: DecodedPayload,
     #[serde(default)]
     pub is_clear_delegation: bool,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub pending_nonces: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +82,7 @@ pub struct AttackWitness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BmcVerdict {
     SafeUpToBound { max_steps: usize },
+    NoCoverage,
     WitnessFound(AttackWitness),
 }
 
@@ -95,6 +103,8 @@ struct ActionProfile {
     is_persistent_tx: bool,
     scope_label: String,
     scope_idx: Option<usize>,
+    account_label: String,
+    pending_nonces: Vec<u64>,
     token_approvals: Vec<(String, String)>,
 }
 
@@ -172,7 +182,15 @@ fn profile_action(action: &CandidateAction, scope_map: &BTreeMap<String, usize>)
         PersistenceClass::SingleUseBearer { nonce } => (nonce, None, false),
         PersistenceClass::BearerWindow {
             replayable_nonces, ..
-        } => (None, Some(replayable_nonces), false),
+        } => {
+            if replayable_nonces > 1 && wei_cost > 0 {
+                match wei_cost.checked_mul(replayable_nonces as u128) {
+                    Some(agg) => wei_cost = agg,
+                    None => unbounded_spend = true,
+                }
+            }
+            (None, Some(replayable_nonces), false)
+        }
         PersistenceClass::PersistentState => (None, None, true),
         PersistenceClass::AtomicImmediate => (None, None, false),
     };
@@ -188,6 +206,8 @@ fn profile_action(action: &CandidateAction, scope_map: &BTreeMap<String, usize>)
         is_persistent_tx,
         scope_label,
         scope_idx,
+        account_label: action.account.clone().unwrap_or_else(|| "default_eoa".into()),
+        pending_nonces: action.pending_nonces.clone(),
         token_approvals,
     }
 }
@@ -207,6 +227,9 @@ fn plan_severance(chosen_indices: &[usize], profiles: &[ActionProfile]) -> Vec<S
         }
         if let Some(n) = p.single_use_nonce {
             seen_nonces.insert((n, p.scope_label.clone()));
+        }
+        for &pn in &p.pending_nonces {
+            seen_nonces.insert((pn, p.scope_label.clone()));
         }
         for (tok, sp) in &p.token_approvals {
             seen_approvals.insert((tok.clone(), sp.clone(), p.scope_label.clone()));
@@ -239,10 +262,14 @@ pub fn synthesize_attack_witness(
     if policy.max_steps == 0 {
         return Err(ProverError::ZeroSteps);
     }
-    if actions.is_empty() {
-        return Ok(BmcVerdict::SafeUpToBound {
-            max_steps: policy.max_steps,
+    if policy.max_steps > MAX_BMC_STEPS {
+        return Err(ProverError::StepBoundExceeded {
+            requested: policy.max_steps,
+            max: MAX_BMC_STEPS,
         });
+    }
+    if actions.is_empty() {
+        return Ok(BmcVerdict::NoCoverage);
     }
 
     let mut scope_map: BTreeMap<String, usize> = BTreeMap::new();
@@ -323,6 +350,7 @@ pub fn synthesize_attack_witness(
                 for j in i..n {
                     if profiles[j].single_use_nonce == Some(ni)
                         && profiles[j].scope_label.eq_ignore_ascii_case(&profiles[i].scope_label)
+                        && profiles[j].account_label.eq_ignore_ascii_case(&profiles[i].account_label)
                     {
                         for t1 in 0..k {
                             for t2 in (t1 + 1)..k {

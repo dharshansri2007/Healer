@@ -123,6 +123,7 @@ ascent! {
     relation pep_gate(String);
     relation content_validating_pep(String);
     relation sanitizer(String);
+    relation sanitizer_authority(String, String);
     relation sign_sink(String);
     relation control_edge(String, String);
     relation write_edge(String, String);
@@ -132,13 +133,23 @@ ascent! {
     unmediated(src, src) <-- untrusted(src), !pep_gate(src);
     unmediated(src, nxt) <-- unmediated(src, cur), control_edge(cur, nxt), !pep_gate(nxt);
 
+    relation any_reaches(String, String);
+    any_reaches(src, src) <-- untrusted(src);
+    any_reaches(src, nxt) <-- any_reaches(src, cur), control_edge(cur, nxt);
+
+    relation compromised_sanitizer(String);
+    compromised_sanitizer(san) <-- sanitizer_authority(san, auth), any_reaches(_, auth);
+
+    relation effective_sanitizer(String);
+    effective_sanitizer(san) <-- sanitizer(san), !compromised_sanitizer(san);
+
     relation caller_reaches(String, String);
-    caller_reaches(src, src) <-- untrusted(src), !content_validating_pep(src), !sanitizer(src);
+    caller_reaches(src, src) <-- untrusted(src), !content_validating_pep(src), !effective_sanitizer(src);
     caller_reaches(src, nxt) <--
         caller_reaches(src, cur),
         control_edge(cur, nxt),
         !content_validating_pep(nxt),
-        !sanitizer(nxt);
+        !effective_sanitizer(nxt);
 
     relation pep_reaches(String, String);
     pep_reaches(pep, pep) <-- pep_gate(pep);
@@ -156,15 +167,15 @@ ascent! {
     relation data_tainted(String, String);
 
     // Direct RPC/oracle taint + store read/write taint
-    data_tainted(src, n) <-- caller_reaches(src, n), !untrusted(n), !pep_gate(n), !sanitizer(n);
-    store_tainted(src, st) <-- caller_reaches(src, w), write_edge(w, st), !sanitizer(st);
-    data_tainted(src, n) <-- store_tainted(src, st), read_edge(n, st), !sanitizer(n);
+    data_tainted(src, n) <-- caller_reaches(src, n), !untrusted(n), !pep_gate(n), !effective_sanitizer(n);
+    store_tainted(src, st) <-- caller_reaches(src, w), write_edge(w, st), !effective_sanitizer(st);
+    data_tainted(src, n) <-- store_tainted(src, st), read_edge(n, st), !effective_sanitizer(n);
     data_tainted(src, c) <--
         data_tainted(src, p),
         control_edge(p, c),
         !content_validating_pep(c),
-        !sanitizer(c);
-    store_tainted(src, o) <-- data_tainted(src, w), write_edge(w, o), !sanitizer(o);
+        !effective_sanitizer(c);
+    store_tainted(src, o) <-- data_tainted(src, w), write_edge(w, o), !effective_sanitizer(o);
 
     relation control_bypass(String, String);
     control_bypass(src, sink) <-- unmediated(src, sink), sign_sink(sink);
@@ -258,6 +269,7 @@ fn validate_graph(graph: &WorkflowGraph, artifacts: &[SinkArtifact]) -> Result<(
 
     for (san, auth) in &graph.sanitizer_authorities {
         check_node_name(san, &mut seen)?;
+        check_node_name(auth, &mut seen)?;
         if !san_set.contains(san.as_str()) {
             return Err(GraphError::CompromisedSanitizer(san.clone()));
         }
@@ -323,6 +335,11 @@ pub fn evaluate_dual_cut(
     prog.pep_gate = graph.pep_gates.iter().cloned().map(|x| (x,)).collect();
     prog.content_validating_pep = graph.content_validating_peps.iter().cloned().map(|x| (x,)).collect();
     prog.sanitizer = graph.sanitizers.iter().cloned().map(|x| (x,)).collect();
+    prog.sanitizer_authority = graph
+        .sanitizer_authorities
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     prog.sign_sink = graph.sign_sinks.iter().cloned().map(|x| (x,)).collect();
     prog.control_edge = graph.control_edges.clone();
     prog.write_edge = graph.write_edges.clone();

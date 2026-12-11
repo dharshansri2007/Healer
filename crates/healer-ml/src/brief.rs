@@ -125,6 +125,11 @@ pub fn generate_advisory_triage(
         }
     }
 
+    if report.bmc_verdict == BmcVerdict::NoCoverage {
+        findings.push("[Coverage Gap] Z3 BMC received zero candidate_actions (fail-closed NoCoverage).".into());
+        remediation.push("Populate candidate_actions matching all declared sink artifacts before granting production clearance.".into());
+    }
+
     if gr.verdict == DualCutVerdict::NoCoverage {
         for (sink, class) in &gr.uncovered_classes {
             findings.push(format!(

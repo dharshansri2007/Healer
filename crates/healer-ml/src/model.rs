@@ -270,7 +270,7 @@ impl TriageModel {
 
         if formally_violated && score < 75 {
             score = 75;
-        } else if report.graph_report.verdict == DualCutVerdict::NoCoverage && score < 50 {
+        } else if (report.graph_report.verdict == DualCutVerdict::NoCoverage || report.bmc_verdict == BmcVerdict::NoCoverage) && score < 50 {
             score = 50;
         }
 
