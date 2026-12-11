@@ -92,3 +92,36 @@ fn revm_proves_single_atomic_0x04_burn_neutralizes_presigned_window() {
     assert!(!naive_proof.attacker_neutralized);
     assert!(naive_proof.victim_delegation_after_attacker_replay.is_some());
 }
+
+#[test]
+fn w2_h3_measures_atomic_7702_burn_gas_curve_up_to_100_tuples() {
+    let victim = Address::repeat_byte(0x11);
+    let sponsor = Address::repeat_byte(0x22);
+    let attacker_relayer = Address::repeat_byte(0x33);
+    let malicious_delegate = Address::repeat_byte(0xde);
+
+    let mut prev_gas = 0u64;
+    for batch_len in [1usize, 5, 10, 25, 50, 100] {
+        let nonces: Vec<u64> = (7..(7 + batch_len as u64)).collect();
+        let proof = prove_atomic_7702_burn_in_revm(
+            1,
+            victim,
+            sponsor,
+            attacker_relayer,
+            malicious_delegate,
+            7,
+            &nonces,
+            &nonces,
+        )
+        .unwrap();
+        println!(
+            "W2-H3 batch_len={batch_len:3} | gas_used={:7} | per_tuple~={:5} | neutralized={}",
+            proof.gas_used_by_burn,
+            proof.gas_used_by_burn / (batch_len as u64),
+            proof.attacker_neutralized
+        );
+        assert!(proof.attacker_neutralized);
+        assert!(proof.gas_used_by_burn > prev_gas);
+        prev_gas = proof.gas_used_by_burn;
+    }
+}

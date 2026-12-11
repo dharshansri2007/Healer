@@ -1883,6 +1883,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "healer-probe"
+version = "0.1.0"
+dependencies = [
+ "healer-ir",
+ "healer-prover",
+ "hex",
+ "revm",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "z3",
+]
+
+[[package]]
 name = "healer-prover"
 version = "0.1.0"
 dependencies = [

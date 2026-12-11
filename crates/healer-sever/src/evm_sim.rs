@@ -17,6 +17,7 @@ pub const EIP7702_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmBurnProof {
     pub victim_nonce_before: u64,
+    pub gas_used_by_burn: u64,
     pub victim_nonce_after_burn: u64,
     pub victim_delegation_after_burn: Option<String>,
     pub victim_nonce_after_attacker_replay: u64,
@@ -69,7 +70,7 @@ fn build_7702_tx(
         .tx_type(Some(4))
         .caller(caller)
         .nonce(caller_nonce)
-        .gas_limit(500_000)
+        .gas_limit(100_000 + (tuples.len() as u64) * 35_000)
         .gas_price(2_000_000_000)
         .gas_priority_fee(Some(1_000_000_000))
         .kind(TxKind::Call(to))
@@ -130,8 +131,9 @@ pub fn prove_atomic_7702_burn_in_revm(
         .map(|&n| (chain_id, Address::ZERO, n))
         .collect();
     let def_tx = build_7702_tx(chain_id, sponsor, 0, victim, victim, &def_tuples);
-    evm.transact_commit(def_tx)
+    let def_res = evm.transact_commit(def_tx)
         .map_err(|e| format!("defender 0x04 burn failed in revm: {e:?}"))?;
+    let gas_used_by_burn = def_res.tx_gas_used();
 
     let after_burn = evm.ctx.journaled_state.database.cache.accounts.get(&victim);
     let victim_nonce_after_burn = after_burn.map(|a| a.info.nonce).unwrap_or(0);
@@ -156,6 +158,7 @@ pub fn prove_atomic_7702_burn_in_revm(
 
     Ok(EvmBurnProof {
         victim_nonce_before: initial_victim_nonce,
+        gas_used_by_burn,
         victim_nonce_after_burn,
         victim_delegation_after_burn,
         victim_nonce_after_attacker_replay,

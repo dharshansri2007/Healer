@@ -8,4 +8,5 @@ members = [
     "crates/healer-cli",
     "crates/healer-ml",
     "crates/healer-sever",
+    "crates/healer-probe",
 ]
