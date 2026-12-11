@@ -66,7 +66,7 @@ fn kills_i4_shallow_revocation_soundness() {
         issuer_key_id: "k".into(),
         granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation {
             delegate: Some("0xSweeper".into()),
-            chain_id: Some(0),
+            chain_id: Some("0".into()),
         }]),
         persistence: PersistenceClass::PersistentState,
         replay_scope: ReplayScope::CrossDomainWildcard,
@@ -155,4 +155,43 @@ fn kills_i5_and_i6_three_view_refinement_and_revocation() {
         bad,
         EquivalenceVerdict::PolicyUnderApproximation { .. }
     ));
+}
+
+#[test]
+fn kills_v4_poc3_opaque_policy_and_atomic_refinement() {
+    use healer_ir::{artifact::*, codec::*, lattice::*};
+
+    struct Dec(DecodedPayload);
+    impl ArtifactDecoder for Dec {
+        fn name(&self) -> &'static str { "d" }
+        fn decode(&self, _: &[u8]) -> Result<DecodedPayload, String> { Ok(self.0.clone()) }
+    }
+
+    let opaque_policy = Dec(DecodedPayload {
+        granted_authority: AuthLattice::opaque_top(),
+        persistence: PersistenceClass::PersistentState,
+        replay_scope: ReplayScope::CrossDomainWildcard,
+        revocation: RevocationMechanism::None,
+    });
+    let attacker_drain = Dec(DecodedPayload {
+        granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer { to: Some("0xDead".into()), max_wei: None }]),
+        persistence: PersistenceClass::PersistentState,
+        replay_scope: ReplayScope::CrossDomainWildcard,
+        revocation: RevocationMechanism::None,
+    });
+    assert!(!verify_three_view_refinement(b"x", &opaque_policy, &attacker_drain, &attacker_drain, false).is_safe());
+
+    let p_bearer = Dec(DecodedPayload {
+        granted_authority: AuthLattice::bottom(),
+        persistence: PersistenceClass::BearerWindow { valid_until_epoch: None, replayable_nonces: 2 },
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::NonceSweep,
+    });
+    let sv_atomic = Dec(DecodedPayload {
+        granted_authority: AuthLattice::bottom(),
+        persistence: PersistenceClass::AtomicImmediate,
+        replay_scope: ReplayScope::Scoped("1".into()),
+        revocation: RevocationMechanism::None,
+    });
+    assert!(verify_three_view_refinement(b"x", &p_bearer, &sv_atomic, &sv_atomic, false).is_safe());
 }

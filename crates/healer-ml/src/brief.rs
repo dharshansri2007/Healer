@@ -3,8 +3,6 @@ use healer_graph::dual_cut::DualCutVerdict;
 use healer_prover::bmc::{BmcVerdict, FullVerificationReport, SeveranceAction};
 use serde::Serialize;
 
-/// Strictly non-decisional Layer 6 advisory output.
-/// Formal verdict fields remain untouched and authoritative.
 #[derive(Debug, Clone, Serialize)]
 pub struct AdvisoryTriageReport {
     pub authoritative_graph_verdict: DualCutVerdict,
@@ -17,7 +15,6 @@ pub struct AdvisoryTriageReport {
     pub recommended_remediation: Vec<String>,
 }
 
-/// Produces a deterministic, citation-grounded incident brief from a verified Layer 3+4 report.
 pub fn generate_advisory_triage(
     workflow_name: &str,
     report: &FullVerificationReport,
@@ -58,7 +55,7 @@ pub fn generate_advisory_triage(
             pb.caller, pb.tainted_node, pb.pep_gate, pb.sink
         ));
         remediation.push(format!(
-            "Isolate '{}' from untrusted writes or require a cryptographic signature-verified sanitizer authority.",
+            "Isolate '{}' from untrusted writes/RPC inputs or require a signature-verified sanitizer authority.",
             pb.tainted_node
         ));
     }
@@ -76,10 +73,16 @@ pub fn generate_advisory_triage(
 
     for esc in &gr.artifact_escalations {
         findings.push(format!("[Authority Ceiling] {esc}."));
+        remediation.push(format!(
+            "Restrict the minted artifact or bound key permissions so effective authority stays within the sink ceiling ({esc})."
+        ));
     }
 
     for pv in &gr.persistence_violations {
         findings.push(format!("[Persistence & Revocation] {pv}."));
+        remediation.push(format!(
+            "Attach a defender-controlled revocation_authority with a domain-matched revocation path (or scope to single-chain AtomicImmediate) for: {pv}."
+        ));
     }
 
     if let BmcVerdict::WitnessFound(w) = &report.bmc_verdict {
@@ -94,13 +97,28 @@ pub fn generate_advisory_triage(
                     target_address,
                     scope,
                 } => {
-                    remediation.push(format!(
-                        "Broadcast EIP-7702 clear-delegation transaction setting code target to {target_address} on scope '{scope}'."
-                    ));
+                    if scope.contains("chain_id=0") {
+                        remediation.push(format!(
+                            "Broadcast EIP-7702 clear-delegation (target {target_address}) on EVERY active EVM chain where the EOA holds assets/activity (wildcard chain_id=0 exposure) and rotate/sweep pending authorization nonces."
+                        ));
+                    } else {
+                        remediation.push(format!(
+                            "Broadcast EIP-7702 clear-delegation transaction setting code target to {target_address} on chain scope '{scope}'."
+                        ));
+                    }
                 }
                 SeveranceAction::SweepPendingNonce { nonce, scope } => {
                     remediation.push(format!(
-                        "Submit self-transfer nonce-sweep transaction at nonce {nonce} on scope '{scope}' to invalidate pre-signed bearer."
+                        "Submit a 0-value self-transfer at nonce {nonce} on chain scope '{scope}' (verifying current EOA nonce <= {nonce}) to invalidate the pre-signed bearer."
+                    ));
+                }
+                SeveranceAction::RevokeTokenApproval {
+                    token,
+                    spender,
+                    scope,
+                } => {
+                    remediation.push(format!(
+                        "Broadcast ERC-20 approve({spender}, 0) on token {token} (chain scope '{scope}') to revoke unbounded allowance."
                     ));
                 }
             }

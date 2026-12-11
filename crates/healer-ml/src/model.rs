@@ -30,7 +30,6 @@ pub enum MlError {
     DimensionMismatch { expected: usize, got: usize },
 }
 
-/// Input row matching `healer fuzz-rlp --out-dataset` JSONL schema.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrainingTraceRow {
@@ -74,8 +73,6 @@ fn sigmoid(z: f64) -> f64 {
     }
 }
 
-/// Deterministic Fisher-Yates shuffle using xorshift64* so train/val splits are reproducible
-/// and evenly mix fuzzer traces with structural Layer 3/4 anchors.
 fn deterministic_shuffle<T>(slice: &mut [T], seed: u64) {
     let mut state = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
     for i in (1..slice.len()).rev() {
@@ -93,22 +90,10 @@ impl TrainingTraceRow {
         let is_0x04 = if self.tx_type == "0x04" { 1.0 } else { 0.0 };
         let is_0x05 = if self.tx_type == "0x05" { 1.0 } else { 0.0 };
         let strict_acc = if self.strict_accepted { 1.0 } else { 0.0 };
-        let acc_mismatch = if self.verdict_kind == "AcceptanceMismatch" {
-            1.0
-        } else {
-            0.0
-        };
-        let under_approx = if self.verdict_kind == "PolicyUnderApproximation" {
-            1.0
-        } else {
-            0.0
-        };
+        let acc_mismatch = if self.verdict_kind == "AcceptanceMismatch" { 1.0 } else { 0.0 };
+        let under_approx = if self.verdict_kind == "PolicyUnderApproximation" { 1.0 } else { 0.0 };
         let persistent = if self.is_persistent { 1.0 } else { 0.0 };
-        let wildcard = if self.is_cross_chain_wildcard {
-            1.0
-        } else {
-            0.0
-        };
+        let wildcard = if self.is_cross_chain_wildcard { 1.0 } else { 0.0 };
 
         [
             is_0x04,
@@ -125,8 +110,7 @@ impl TrainingTraceRow {
     }
 
     pub fn is_high_priority_label(&self) -> f64 {
-        if !self.is_safe || (self.strict_accepted && self.is_persistent && self.is_cross_chain_wildcard)
-        {
+        if !self.is_safe || (self.strict_accepted && self.is_persistent && self.is_cross_chain_wildcard) {
             1.0
         } else {
             0.0
@@ -143,29 +127,25 @@ pub fn features_from_verification_report(report: &FullVerificationReport) -> [f6
     let violation_count = (gr.artifact_escalations.len() + gr.persistence_violations.len()) as f64;
 
     let z3_witness = matches!(report.bmc_verdict, BmcVerdict::WitnessFound(_));
-    let has_persistence = !gr.persistence_violations.is_empty() || z3_witness;
-    let has_wildcard = gr
-        .persistence_violations
-        .iter()
-        .any(|s| s.contains("outlives PEP"))
+    let has_persistence = !gr.persistence_violations.is_empty()
         || match &report.bmc_verdict {
-            BmcVerdict::WitnessFound(w) => w
-                .severance_plan
-                .iter()
-                .any(|s| format!("{s:?}").contains("chain_id=0")),
+            BmcVerdict::WitnessFound(w) => w.steps.iter().any(|s| s.delegation_active_after),
             _ => false,
         };
+    let has_wildcard = match &report.bmc_verdict {
+        BmcVerdict::WitnessFound(w) => w
+            .severance_plan
+            .iter()
+            .any(|s| format!("{s:?}").contains("chain_id=0")),
+        _ => false,
+    };
 
     [
         0.0,
         0.0,
         1.0,
         0.0,
-        if !gr.artifact_escalations.is_empty() {
-            1.0
-        } else {
-            0.0
-        },
+        if !gr.artifact_escalations.is_empty() { 1.0 } else { 0.0 },
         if has_persistence { 1.0 } else { 0.0 },
         if has_wildcard { 1.0 } else { 0.0 },
         (bypass_count / 3.0).min(1.0),
@@ -174,11 +154,10 @@ pub fn features_from_verification_report(report: &FullVerificationReport) -> [f6
     ]
 }
 
-/// Trains a pure-Rust L2-regularized logistic triage model on JSONL fuzzer traces
-/// plus structural workflow witness anchors, shuffled deterministically before 80/20 split.
+/// Splits real JSONL traces 80/20 BEFORE appending structural Layer 3/4 anchors to the
+/// training split only—preventing synthetic anchor leakage into held-out validation.
 pub fn train_from_jsonl(jsonl_content: &str) -> Result<TriageModel, MlError> {
-    let mut dataset: Vec<([f64; FEATURE_DIM], f64)> = Vec::new();
-
+    let mut raw_traces: Vec<([f64; FEATURE_DIM], f64)> = Vec::new();
     for (idx, line) in jsonl_content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -189,29 +168,28 @@ pub fn train_from_jsonl(jsonl_content: &str) -> Result<TriageModel, MlError> {
                 line: idx + 1,
                 source,
             })?;
-        dataset.push((row.to_features(), row.is_high_priority_label()));
+        raw_traces.push((row.to_features(), row.is_high_priority_label()));
     }
-
-    if dataset.is_empty() {
+    if raw_traces.is_empty() {
         return Err(MlError::EmptyDataset);
     }
 
+    deterministic_shuffle(&mut raw_traces, 0x517c_c1b7_2722_0a95);
+    let split = ((raw_traces.len() * 4) / 5).max(1);
+    let (train_raw, val_set) = raw_traces.split_at(split);
+
+    let mut train_set: Vec<([f64; FEATURE_DIM], f64)> = train_raw.to_vec();
     let anchors: [([f64; FEATURE_DIM], f64); 6] = [
-        ([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0), // Clean verified workflow
-        ([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0], 1.0), // Graph bypass
-        ([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0], 1.0), // Authority/persistence violation
-        ([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], 1.0), // Z3 witness found
-        ([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0], 1.0), // Full EIP-7702 + Z3 critical
-        ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0), // Rejected benign
+        ([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0),
+        ([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0], 1.0),
+        ([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0], 1.0),
+        ([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], 1.0),
+        ([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0], 1.0),
+        ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0),
     ];
     for _ in 0..80 {
-        dataset.extend_from_slice(&anchors);
+        train_set.extend_from_slice(&anchors);
     }
-
-    deterministic_shuffle(&mut dataset, 0x517c_c1b7_2722_0a95);
-
-    let split = ((dataset.len() * 4) / 5).max(1);
-    let (train_set, val_set) = dataset.split_at(split);
 
     let mut weights = [0.0f64; FEATURE_DIM];
     let mut bias = 0.0f64;
@@ -223,8 +201,7 @@ pub fn train_from_jsonl(jsonl_content: &str) -> Result<TriageModel, MlError> {
     for _ in 0..epochs {
         let mut grad_w = [0.0f64; FEATURE_DIM];
         let mut grad_b = 0.0f64;
-
-        for (x, y) in train_set {
+        for (x, y) in &train_set {
             let mut z = bias;
             for j in 0..FEATURE_DIM {
                 z += weights[j] * x[j];
@@ -235,14 +212,13 @@ pub fn train_from_jsonl(jsonl_content: &str) -> Result<TriageModel, MlError> {
                 grad_w[j] += err * x[j];
             }
         }
-
         bias -= lr * (grad_b / n_train);
         for j in 0..FEATURE_DIM {
             weights[j] -= lr * ((grad_w[j] / n_train) + l2 * weights[j]);
         }
     }
 
-    let eval_set = if val_set.is_empty() { train_set } else { val_set };
+    let eval_set = if val_set.is_empty() { &train_set[..] } else { val_set };
     let mut correct = 0usize;
     for (x, y) in eval_set {
         let mut z = bias;
@@ -257,7 +233,7 @@ pub fn train_from_jsonl(jsonl_content: &str) -> Result<TriageModel, MlError> {
     let validation_accuracy = correct as f64 / eval_set.len() as f64;
 
     Ok(TriageModel {
-        version: "healer-ml-triage-v1".into(),
+        version: "healer-ml-triage-v2".into(),
         feature_names: FEATURE_NAMES.iter().map(|s| (*s).to_string()).collect(),
         weights: weights.to_vec(),
         bias,
@@ -294,6 +270,8 @@ impl TriageModel {
 
         if formally_violated && score < 75 {
             score = 75;
+        } else if report.graph_report.verdict == DualCutVerdict::NoCoverage && score < 50 {
+            score = 50;
         }
 
         let tier = match score {

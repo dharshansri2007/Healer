@@ -141,3 +141,36 @@ fn kills_k3_fail_open_attributes_and_k5_non_minimal_ber() {
     assert!(!r.is_clean());
     assert_eq!(r.policy_violations.len(), 4);
 }
+
+#[test]
+fn kills_v4_poc4_missing_ec_params_and_unscanned_pubkey() {
+    use healer_keygate::{dlp::BabyTable, hsm::*};
+
+    let m = CeremonyManifest {
+        entries: vec![ManifestEntry {
+            object_class: "PUBLIC_KEY".into(),
+            label: "k".into(),
+            id_hex: "01".into(),
+            allow_extractable: false,
+            require_local: false,
+            expected_ec_params_hex: Some(P384_OID_DER_HEX.into()),
+            expected_ec_point_hex: None,
+        }],
+    };
+    let obs = vec![HsmObjectRecord {
+        object_class: "PUBLIC_KEY".into(),
+        label: "k".into(),
+        id_hex: "01".into(),
+        extractable: None,
+        sensitive: None,
+        never_extractable: None,
+        local: Some(true),
+        ec_params_hex: None,
+        ec_point_hex: None,
+    }];
+    let t = BabyTable::new(100, 64).unwrap();
+    let r = verify_inventory_bijection(&obs, &m, Some(&t)).unwrap();
+    assert!(!r.is_clean(), "missing pinned EC_PARAMS and unscanned PUBLIC_KEY must fail closed");
+    assert_eq!(r.policy_violations.len(), 1);
+    assert_eq!(r.unscanned_public_keys.len(), 1);
+}

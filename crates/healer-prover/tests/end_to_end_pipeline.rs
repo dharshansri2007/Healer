@@ -198,3 +198,80 @@ fn end_to_end_eip7702_binary_differential_graph_and_z3_severance() {
         other => panic!("expected EIP-7702 persistence witness, got {other:?}"),
     }
 }
+
+#[test]
+fn kills_v4_poc6_unbounded_approve_0x04_replay_multichain_and_typo() {
+    use healer_ir::{
+        artifact::{DecodedPayload, PersistenceClass, ReplayScope, RevocationMechanism},
+        lattice::{AuthLattice, AuthorityLattice, EvmCap},
+    };
+
+    let pol = BmcPolicy {
+        max_cumulative_wei: 1_000,
+        forbid_persistent_delegation: true,
+        max_steps: 2,
+    };
+
+    // 1. Unlimited ERC-20 TokenApprove MUST be caught as WitnessFound + RevokeTokenApproval
+    let approve_res = synthesize_attack_witness(
+        &[CandidateAction {
+            id: "approve-max".into(),
+            is_clear_delegation: false,
+            payload: DecodedPayload {
+                granted_authority: AuthLattice::evm_only([EvmCap::TokenApprove {
+                    token: Some("0xU".into()),
+                    spender: Some("0xE".into()),
+                    max_amount: None,
+                }]),
+                persistence: PersistenceClass::SingleUseBearer { nonce: Some(1) },
+                replay_scope: ReplayScope::Scoped("1".into()),
+                revocation: RevocationMechanism::NonceSweep,
+            },
+        }],
+        &pol,
+    )
+    .unwrap();
+    assert!(matches!(approve_res, BmcVerdict::WitnessFound(w) if w.severance_plan.iter().any(|s| matches!(s, SeveranceAction::RevokeTokenApproval { .. }))));
+
+    // 2. Single 0x04 PersistentState tx with 600 wei MUST NOT replay twice to fake 1200 wei
+    let tx04_val = CandidateAction {
+        id: "tx04-val".into(),
+        is_clear_delegation: false,
+        payload: DecodedPayload {
+            granted_authority: AuthLattice::evm_only([
+                EvmCap::NativeTransfer { to: Some("0x11".into()), max_wei: Some(600) },
+                EvmCap::CodeDelegation { delegate: Some("0xDe".into()), chain_id: Some("1".into()) },
+            ]),
+            persistence: PersistenceClass::PersistentState,
+            replay_scope: ReplayScope::Scoped("1".into()),
+            revocation: RevocationMechanism::ClearDelegation { target_address: ZERO_ADDRESS.into() },
+        },
+    };
+    assert_eq!(
+        synthesize_attack_witness(
+            &[tx04_val.clone()],
+            &BmcPolicy { max_cumulative_wei: 1_000, forbid_persistent_delegation: false, max_steps: 3 }
+        ).unwrap(),
+        BmcVerdict::SafeUpToBound { max_steps: 3 }
+    );
+
+    // 3. Clearing chain 137 MUST NOT clear active delegation on chain 1
+    let clear_137 = CandidateAction {
+        id: "clear-137".into(),
+        is_clear_delegation: true,
+        payload: DecodedPayload {
+            granted_authority: AuthLattice::bottom(),
+            persistence: PersistenceClass::SingleUseBearer { nonce: Some(9) },
+            replay_scope: ReplayScope::Scoped("137".into()),
+            revocation: RevocationMechanism::NonceSweep,
+        },
+    };
+    assert!(matches!(
+        synthesize_attack_witness(&[tx04_val, clear_137], &pol).unwrap(),
+        BmcVerdict::WitnessFound(_)
+    ));
+
+    // 4. Typo field `is_clear_delagation` MUST fail deserialization
+    let typo_json = r#"{"id":"x","payload":{"granted_authority":{"evm":{"Finite":[]},"pki":{"Finite":[]},"cloud":{"Finite":[]},"opaque":false},"persistence":"AtomicImmediate","replay_scope":{"Scoped":"1"},"revocation":"None"},"is_clear_delagation":true}"#;
+    assert!(serde_json::from_str::<CandidateAction>(typo_json).is_err());
+}

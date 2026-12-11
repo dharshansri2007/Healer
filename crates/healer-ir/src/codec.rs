@@ -1,38 +1,32 @@
-use crate::{artifact::DecodedPayload, lattice::AuthorityLattice};
+use crate::{
+    artifact::{DecodedPayload, PersistenceClass, RevocationMechanism},
+    lattice::AuthorityLattice,
+};
 
-/// Decoder interface returning ONLY wire-level semantics derivable from raw bytes.
 pub trait ArtifactDecoder {
     fn name(&self) -> &'static str;
     fn decode(&self, raw: &[u8]) -> Result<DecodedPayload, String>;
 }
 
-/// Outcome of Three-View Refinement verification on identical raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EquivalenceVerdict {
-    /// Policy, Signer, and Verifier agree semantically on authority, persistence, scope, and revocation.
     Equivalent(DecodedPayload),
-    /// Signer and Verifier agree semantically, and are strictly within Policy's approved envelope.
     SafeRefinement {
         policy: DecodedPayload,
         effective: DecodedPayload,
     },
-    /// All three views rejected the bytes AND the signer does not fall back to opaque signing.
     RejectedByAll,
-    /// CRITICAL: All three views failed to parse, but signer falls back to raw opaque digest signing.
     OpaqueEscalation,
-    /// Views disagree on syntactic validity.
     AcceptanceMismatch {
         policy_ok: bool,
         signer_ok: bool,
         verifier_ok: bool,
     },
-    /// CRITICAL: Signer or Verifier widens authority, persistence, scope, or breaks revocation vs Policy.
     PolicyUnderApproximation {
         policy: DecodedPayload,
         signer: DecodedPayload,
         verifier: DecodedPayload,
     },
-    /// Signer and Verifier disagree semantically with each other on what the bytes mean.
     SignerVerifierDivergence {
         signer: DecodedPayload,
         verifier: DecodedPayload,
@@ -50,8 +44,16 @@ impl EquivalenceVerdict {
     }
 }
 
-/// Feeds identical raw bytes into Policy, Signer, and Verifier decoders,
-/// comparing canonicalized semantics under refinement on authority, persistence, scope, and revocation.
+fn revocation_eq(a: &RevocationMechanism, b: &RevocationMechanism) -> bool {
+    match (a, b) {
+        (
+            RevocationMechanism::ClearDelegation { target_address: x },
+            RevocationMechanism::ClearDelegation { target_address: y },
+        ) => x.eq_ignore_ascii_case(y),
+        _ => a == b,
+    }
+}
+
 pub fn verify_three_view_refinement(
     raw: &[u8],
     policy: &dyn ArtifactDecoder,
@@ -69,6 +71,14 @@ pub fn verify_three_view_refinement(
             let sn = sa.canonicalize();
             let vn = va.canonicalize();
 
+            if pn.granted_authority.is_unbounded() {
+                return EquivalenceVerdict::PolicyUnderApproximation {
+                    policy: pn,
+                    signer: sn,
+                    verifier: vn,
+                };
+            }
+
             if !sn.semantically_eq(&vn) {
                 return EquivalenceVerdict::SignerVerifierDivergence {
                     signer: sn,
@@ -83,7 +93,8 @@ pub fn verify_three_view_refinement(
             let authority_ok = vn.granted_authority.leq(&pn.granted_authority);
             let persistence_ok = vn.persistence.leq(&pn.persistence);
             let scope_ok = vn.replay_scope.leq(&pn.replay_scope);
-            let revocation_ok = vn.revocation == pn.revocation;
+            let revocation_ok = matches!(vn.persistence, PersistenceClass::AtomicImmediate)
+                || revocation_eq(&vn.revocation, &pn.revocation);
 
             if authority_ok && persistence_ok && scope_ok && revocation_ok {
                 EquivalenceVerdict::SafeRefinement {

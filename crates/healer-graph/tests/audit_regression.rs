@@ -251,3 +251,91 @@ fn kills_g7_per_class_coverage_and_i3_graph_key_bindings() {
     assert_eq!(full.verdict, DualCutVerdict::Violated);
     assert_eq!(full.artifact_escalations.len(), 1);
 }
+
+#[test]
+fn kills_v4_poc1_and_poc2_rpc_taint_partial_top_and_unreachable_sink() {
+    use healer_graph::dual_cut::*;
+    use healer_ir::{artifact::*, lattice::*};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let s = |x: &str| x.to_string();
+
+    // PoC 1: Direct RPC oracle taint without write_edge/read_edge MUST fail Dual-Cut
+    let mut policies = BTreeMap::new();
+    policies.insert(s("hsm"), AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(100) }]));
+    let mut classes = BTreeMap::new();
+    classes.insert(s("hsm"), BTreeSet::from([s("tx")]));
+    let g_rpc = WorkflowGraph {
+        untrusted_callers: vec![s("attacker_api")],
+        pep_gates: vec![s("policy_engine")],
+        content_validating_peps: vec![s("policy_engine")],
+        sign_sinks: vec![s("hsm")],
+        sink_policies: policies.clone(),
+        sink_artifact_classes: classes.clone(),
+        control_edges: vec![
+            (s("attacker_api"), s("policy_engine")),
+            (s("policy_engine"), s("hsm")),
+            (s("attacker_api"), s("price_oracle")),
+            (s("policy_engine"), s("price_oracle")),
+        ],
+        ..Default::default()
+    };
+    let benign_art = SinkArtifact {
+        sink: s("hsm"),
+        artifact_class: s("tx"),
+        artifact: SignableArtifact {
+            artifact_id: s("1"),
+            issuer_key_id: s("k1"),
+            granted_authority: AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(100) }]),
+            persistence: PersistenceClass::AtomicImmediate,
+            replay_scope: ReplayScope::Scoped(s("1")),
+            revocation: RevocationMechanism::None,
+            revocation_authority: None,
+        },
+    };
+    let rep_rpc = evaluate_dual_cut(&g_rpc, &[benign_art]).unwrap();
+    assert_eq!(rep_rpc.verdict, DualCutVerdict::Violated);
+    assert!(!rep_rpc.provenance_bypasses.is_empty());
+
+    // PoC 2A: Partial single-domain CapSet::Top MUST be rejected as UnboundedPolicyCeiling
+    let partial_top = AuthLattice {
+        evm: CapSet::Top,
+        pki: CapSet::bottom(),
+        cloud: CapSet::bottom(),
+        opaque: false,
+    };
+    assert!(partial_top.is_unbounded());
+
+    // PoC 2B: Unreachable cron/cold_sink MUST still enforce policy ceilings & revocation
+    let mut cold_pol = BTreeMap::new();
+    cold_pol.insert(s("cold_sink"), AuthLattice::evm_only([EvmCap::NativeTransfer { to: None, max_wei: Some(1) }]));
+    let mut cold_cls = BTreeMap::new();
+    cold_cls.insert(s("cold_sink"), BTreeSet::from([s("tx")]));
+    let g_cold = WorkflowGraph {
+        untrusted_callers: vec![s("Attacker")],
+        pep_gates: vec![s("pep")],
+        content_validating_peps: vec![s("pep")],
+        sign_sinks: vec![s("cold_sink")],
+        sink_policies: cold_pol,
+        sink_artifact_classes: cold_cls,
+        control_edges: vec![(s("Attacker"), s("pep")), (s("cron"), s("cold_sink"))],
+        ..Default::default()
+    };
+    let bad_cold = SinkArtifact {
+        sink: s("cold_sink"),
+        artifact_class: s("tx"),
+        artifact: SignableArtifact {
+            artifact_id: s("a2"),
+            issuer_key_id: s("k2"),
+            granted_authority: AuthLattice::top(),
+            persistence: PersistenceClass::PersistentState,
+            replay_scope: ReplayScope::CrossDomainWildcard,
+            revocation: RevocationMechanism::None,
+            revocation_authority: Some(s("attacker")),
+        },
+    };
+    let rep_cold = evaluate_dual_cut(&g_cold, &[bad_cold]).unwrap();
+    assert_eq!(rep_cold.verdict, DualCutVerdict::Violated);
+    assert!(!rep_cold.artifact_escalations.is_empty());
+    assert!(!rep_cold.persistence_violations.is_empty());
+}

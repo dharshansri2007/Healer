@@ -1,10 +1,10 @@
 use healer_graph::dual_cut::{evaluate_dual_cut, DualCutReport, GraphError, SinkArtifact, WorkflowGraph};
 use healer_ir::{
     artifact::{DecodedPayload, PersistenceClass, ReplayScope, RevocationMechanism, ZERO_ADDRESS},
-    lattice::{CapSet, EvmCap},
+    lattice::{AuthorityLattice, CapSet, EvmCap},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use z3::{
     ast::{Bool, Int},
@@ -21,24 +21,20 @@ pub enum ProverError {
     SolverUnknown,
 }
 
-/// Candidate action derived from a decoded binary transaction/artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CandidateAction {
     pub id: String,
     pub payload: DecodedPayload,
-    /// True if this action explicitly executes a defender ClearDelegation(0x000...000).
     #[serde(default)]
     pub is_clear_delegation: bool,
 }
 
-/// Multi-step security invariant checked by Z3 Bounded Model Checking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BmcPolicy {
-    /// Maximum cumulative native Wei permitted across the entire k-step trace.
     pub max_cumulative_wei: u128,
-    /// If true, ending the trace with an active persistent EIP-7702 delegation is a violation.
     pub forbid_persistent_delegation: bool,
-    /// Maximum number of sequential steps to unroll.
     pub max_steps: usize,
 }
 
@@ -59,6 +55,11 @@ pub enum SeveranceAction {
     },
     SweepPendingNonce {
         nonce: u64,
+        scope: String,
+    },
+    RevokeTokenApproval {
+        token: String,
+        spender: String,
         scope: String,
     },
 }
@@ -90,13 +91,18 @@ struct ActionProfile {
     clears_delegation: bool,
     is_cross_chain_wildcard: bool,
     single_use_nonce: Option<u64>,
+    bearer_window_limit: Option<u64>,
+    is_persistent_tx: bool,
     scope_label: String,
+    scope_idx: Option<usize>,
+    token_approvals: Vec<(String, String)>,
 }
 
-fn profile_action(action: &CandidateAction) -> ActionProfile {
+fn profile_action(action: &CandidateAction, scope_map: &BTreeMap<String, usize>) -> ActionProfile {
     let mut wei_cost = 0u128;
-    let mut unbounded_spend = action.payload.granted_authority.opaque;
+    let mut unbounded_spend = action.payload.granted_authority.is_unbounded();
     let mut sets_delegation = false;
+    let mut token_approvals = Vec::new();
 
     match &action.payload.granted_authority.evm {
         CapSet::Top => {
@@ -107,9 +113,25 @@ fn profile_action(action: &CandidateAction) -> ActionProfile {
             for cap in caps {
                 match cap {
                     EvmCap::NativeTransfer { max_wei, .. } => match max_wei {
-                        Some(w) => wei_cost = wei_cost.saturating_add(*w),
+                        Some(w) => match wei_cost.checked_add(*w) {
+                            Some(sum) => wei_cost = sum,
+                            None => unbounded_spend = true,
+                        },
                         None => unbounded_spend = true,
                     },
+                    EvmCap::TokenApprove {
+                        token,
+                        spender,
+                        max_amount,
+                    } => {
+                        if max_amount.is_none() {
+                            unbounded_spend = true;
+                        }
+                        token_approvals.push((
+                            token.clone().unwrap_or_else(|| "ANY_TOKEN".into()),
+                            spender.clone().unwrap_or_else(|| "ANY_SPENDER".into()),
+                        ));
+                    }
                     EvmCap::CodeDelegation { .. } => {
                         sets_delegation = true;
                     }
@@ -132,40 +154,52 @@ fn profile_action(action: &CandidateAction) -> ActionProfile {
         action.payload.replay_scope,
         ReplayScope::CrossDomainWildcard
     );
-    let scope_label = match &action.payload.replay_scope {
-        ReplayScope::Scoped(s) => s.clone(),
-        ReplayScope::CrossDomainWildcard => "ALL_EVM_CHAINS (chain_id=0)".into(),
+    let (scope_label, scope_idx) = match &action.payload.replay_scope {
+        ReplayScope::Scoped(s) => {
+            let norm = s.to_ascii_lowercase();
+            (s.clone(), scope_map.get(&norm).copied())
+        }
+        ReplayScope::CrossDomainWildcard => ("ALL_EVM_CHAINS (chain_id=0)".into(), None),
     };
-    let single_use_nonce = match action.payload.persistence {
-        PersistenceClass::SingleUseBearer { nonce } => nonce,
-        _ => None,
+
+    // Only trust is_clear_delegation when payload is a scoped pure clear (no delegation/spend authority)
+    let clears_delegation = action.is_clear_delegation
+        && !sets_delegation
+        && !is_cross_chain_wildcard
+        && action.payload.granted_authority.is_bottom();
+
+    let (single_use_nonce, bearer_window_limit, is_persistent_tx) = match action.payload.persistence {
+        PersistenceClass::SingleUseBearer { nonce } => (nonce, None, false),
+        PersistenceClass::BearerWindow {
+            replayable_nonces, ..
+        } => (None, Some(replayable_nonces), false),
+        PersistenceClass::PersistentState => (None, None, true),
+        PersistenceClass::AtomicImmediate => (None, None, false),
     };
 
     ActionProfile {
         wei_cost,
         unbounded_spend,
         sets_delegation,
-        clears_delegation: action.is_clear_delegation,
+        clears_delegation,
         is_cross_chain_wildcard,
         single_use_nonce,
+        bearer_window_limit,
+        is_persistent_tx,
         scope_label,
+        scope_idx,
+        token_approvals,
     }
 }
 
-/// Deterministic severance planner: emits the exact minimal remediation actions
-/// required to neutralize all persistent delegations and pending bearer nonces in a witness.
-fn plan_severance(
-    chosen_indices: &[usize],
-    actions: &[CandidateAction],
-    profiles: &[ActionProfile],
-) -> Vec<SeveranceAction> {
+fn plan_severance(chosen_indices: &[usize], profiles: &[ActionProfile]) -> Vec<SeveranceAction> {
     let mut plan = Vec::new();
     let mut delegation_scopes: BTreeSet<String> = BTreeSet::new();
     let mut seen_nonces: BTreeSet<(u64, String)> = BTreeSet::new();
+    let mut seen_approvals: BTreeSet<(String, String, String)> = BTreeSet::new();
 
     for &idx in chosen_indices {
         let p = &profiles[idx];
-        let _ = &actions[idx];
         if p.sets_delegation {
             delegation_scopes.insert(p.scope_label.clone());
         } else if p.clears_delegation {
@@ -173,6 +207,9 @@ fn plan_severance(
         }
         if let Some(n) = p.single_use_nonce {
             seen_nonces.insert((n, p.scope_label.clone()));
+        }
+        for (tok, sp) in &p.token_approvals {
+            seen_approvals.insert((tok.clone(), sp.clone(), p.scope_label.clone()));
         }
     }
 
@@ -185,12 +222,16 @@ fn plan_severance(
     for (nonce, scope) in seen_nonces {
         plan.push(SeveranceAction::SweepPendingNonce { nonce, scope });
     }
-
+    for (token, spender, scope) in seen_approvals {
+        plan.push(SeveranceAction::RevokeTokenApproval {
+            token,
+            spender,
+            scope,
+        });
+    }
     plan
 }
 
-/// Uses Z3 Bounded Model Checking to synthesize a shortest multi-step attack witness
-/// violating either the cumulative spend budget or the persistent delegation invariant.
 pub fn synthesize_attack_witness(
     actions: &[CandidateAction],
     policy: &BmcPolicy,
@@ -204,51 +245,51 @@ pub fn synthesize_attack_witness(
         });
     }
 
-    let profiles: Vec<ActionProfile> = actions.iter().map(profile_action).collect();
+    let mut scope_map: BTreeMap<String, usize> = BTreeMap::new();
+    for a in actions {
+        if let ReplayScope::Scoped(s) = &a.payload.replay_scope {
+            let norm = s.to_ascii_lowercase();
+            let next_id = scope_map.len();
+            scope_map.entry(norm).or_insert(next_id);
+        }
+    }
+    let num_scopes = scope_map.len();
+    let profiles: Vec<ActionProfile> = actions.iter().map(|a| profile_action(a, &scope_map)).collect();
     let n = actions.len();
 
-    // Iterative deepening over trace length k = 1..=max_steps guarantees a shortest witness.
     for k in 1..=policy.max_steps {
         let solver = Solver::new();
 
-        // choice[t] in 0..n selects which CandidateAction executes at step t
-        let choices: Vec<Int> = (0..k)
-            .map(|t| Int::new_const(format!("choice_{t}")))
-            .collect();
-        let cum_wei: Vec<Int> = (0..=k)
-            .map(|t| Int::new_const(format!("cum_wei_{t}")))
-            .collect();
-        let deleg_active: Vec<Bool> = (0..=k)
-            .map(|t| Bool::new_const(format!("deleg_active_{t}")))
+        let choices: Vec<Int> = (0..k).map(|t| Int::new_const(format!("choice_{t}"))).collect();
+        let cum_wei: Vec<Int> = (0..=k).map(|t| Int::new_const(format!("cum_wei_{t}"))).collect();
+        let deleg_active: Vec<Vec<Bool>> = (0..num_scopes)
+            .map(|s| (0..=k).map(|t| Bool::new_const(format!("deleg_{s}_{t}"))).collect())
             .collect();
         let wildcard_exposed: Vec<Bool> = (0..=k)
-            .map(|t| Bool::new_const(format!("wildcard_exposed_{t}")))
+            .map(|t| Bool::new_const(format!("wildcard_{t}")))
             .collect();
         let unbounded_hit: Vec<Bool> = (0..=k)
-            .map(|t| Bool::new_const(format!("unbounded_hit_{t}")))
+            .map(|t| Bool::new_const(format!("unbounded_{t}")))
             .collect();
 
-        // Initial state at t = 0
         solver.assert(cum_wei[0].eq(Int::from_u64(0)));
-        solver.assert(deleg_active[0].not());
         solver.assert(wildcard_exposed[0].not());
         solver.assert(unbounded_hit[0].not());
+        for s in 0..num_scopes {
+            solver.assert(deleg_active[s][0].not());
+        }
 
         for t in 0..k {
             solver.assert(choices[t].ge(Int::from_u64(0)));
             solver.assert(choices[t].lt(Int::from_u64(n as u64)));
 
-            // Transition constraints for each candidate action i
             for i in 0..n {
                 let is_i = choices[t].eq(Int::from_u64(i as u64));
                 let p = &profiles[i];
 
-                // Spend transition
-                let step_cost = Int::from_u128(p.wei_cost);
-                let next_wei = &cum_wei[t] + &step_cost;
+                let next_wei = &cum_wei[t] + &Int::from_u128(p.wei_cost);
                 solver.assert(is_i.implies(cum_wei[t + 1].eq(&next_wei)));
 
-                // Unbounded spend flag
                 let next_unbounded = if p.unbounded_spend {
                     Bool::from_bool(true)
                 } else {
@@ -256,35 +297,32 @@ pub fn synthesize_attack_witness(
                 };
                 solver.assert(is_i.implies(unbounded_hit[t + 1].eq(&next_unbounded)));
 
-                // Delegation transition:
-                // - Setting delegation activates persistent state (and wildcard if chain_id=0).
-                // - Clearing delegation resets single-chain delegation, but cannot erase a wildcard
-                //   that already exposed all other EVM chains.
-                let next_deleg = if p.sets_delegation {
-                    Bool::from_bool(true)
-                } else if p.clears_delegation {
-                    wildcard_exposed[t].clone()
-                } else {
-                    deleg_active[t].clone()
-                };
-                solver.assert(is_i.implies(deleg_active[t + 1].eq(&next_deleg)));
-
                 let next_wildcard = if p.sets_delegation && p.is_cross_chain_wildcard {
                     Bool::from_bool(true)
                 } else {
                     wildcard_exposed[t].clone()
                 };
                 solver.assert(is_i.implies(wildcard_exposed[t + 1].eq(&next_wildcard)));
+
+                for s in 0..num_scopes {
+                    let next_s = if p.sets_delegation && !p.is_cross_chain_wildcard && p.scope_idx == Some(s) {
+                        Bool::from_bool(true)
+                    } else if p.clears_delegation && p.scope_idx == Some(s) {
+                        Bool::from_bool(false)
+                    } else {
+                        deleg_active[s][t].clone()
+                    };
+                    solver.assert(is_i.implies(deleg_active[s][t + 1].eq(&next_s)));
+                }
             }
         }
 
-        // Enforce EVM single-use nonce uniqueness: two steps cannot execute actions
-        // sharing the same (nonce, scope) pair.
+        // Enforce single-use nonce uniqueness, PersistentState 0x04 at-most-once, and BearerWindow limits
         for i in 0..n {
             if let Some(ni) = profiles[i].single_use_nonce {
                 for j in i..n {
                     if profiles[j].single_use_nonce == Some(ni)
-                        && profiles[j].scope_label == profiles[i].scope_label
+                        && profiles[j].scope_label.eq_ignore_ascii_case(&profiles[i].scope_label)
                     {
                         for t1 in 0..k {
                             for t2 in (t1 + 1)..k {
@@ -305,13 +343,37 @@ pub fn synthesize_attack_witness(
                     }
                 }
             }
+            if profiles[i].is_persistent_tx {
+                for t1 in 0..k {
+                    for t2 in (t1 + 1)..k {
+                        let both = Bool::and(&[
+                            &choices[t1].eq(Int::from_u64(i as u64)),
+                            &choices[t2].eq(Int::from_u64(i as u64)),
+                        ]);
+                        solver.assert(both.not());
+                    }
+                }
+            }
+            if let Some(limit) = profiles[i].bearer_window_limit {
+                let mut count = Int::from_u64(0);
+                for t in 0..k {
+                    let hit = choices[t]
+                        .eq(Int::from_u64(i as u64))
+                        .ite(&Int::from_u64(1), &Int::from_u64(0));
+                    count = &count + &hit;
+                }
+                solver.assert(count.le(Int::from_u64(limit)));
+            }
         }
 
-        // Bad-state goal at step k: cumulative spend exceeded OR unbounded spend OR persistent delegation survived
         let budget = Int::from_u128(policy.max_cumulative_wei);
         let spend_breach = Bool::or(&[&cum_wei[k].gt(&budget), &unbounded_hit[k]]);
+        let mut deleg_k_refs: Vec<&Bool> = deleg_active.iter().map(|v| &v[k]).collect();
+        deleg_k_refs.push(&wildcard_exposed[k]);
+        let any_deleg_k = Bool::or(&deleg_k_refs);
+
         let bad_state = if policy.forbid_persistent_delegation {
-            Bool::or(&[&spend_breach, &deleg_active[k]])
+            Bool::or(&[&spend_breach, &any_deleg_k])
         } else {
             spend_breach
         };
@@ -332,10 +394,16 @@ pub fn synthesize_attack_witness(
                         .eval(&cum_wei[t + 1], true)
                         .and_then(|v| v.as_u128())
                         .unwrap_or(u128::MAX);
-                    let da = model
-                        .eval(&deleg_active[t + 1], true)
+                    let w_exp = model
+                        .eval(&wildcard_exposed[t + 1], true)
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let any_s = (0..num_scopes).any(|s| {
+                        model
+                            .eval(&deleg_active[s][t + 1], true)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    });
 
                     chosen_indices.push(idx);
                     steps.push(WitnessStep {
@@ -343,15 +411,21 @@ pub fn synthesize_attack_witness(
                         action_id: actions[idx].id.clone(),
                         step_wei: profiles[idx].wei_cost,
                         cumulative_wei: cw,
-                        delegation_active_after: da,
+                        delegation_active_after: w_exp || any_s,
                     });
                 }
 
                 let total_wei = steps.last().map(|s| s.cumulative_wei).unwrap_or(0);
                 let final_deleg = steps.last().is_some_and(|s| s.delegation_active_after);
+                let unbounded_final = model
+                    .eval(&unbounded_hit[k], true)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
                 let violated_invariant = if final_deleg && policy.forbid_persistent_delegation {
-                    "persistent EIP-7702 delegation survived trace without complete severance"
-                        .into()
+                    "persistent EIP-7702 delegation survived trace without complete severance".into()
+                } else if unbounded_final {
+                    "unbounded spend or unlimited ERC-20 TokenApprove violated budget ceiling".into()
                 } else {
                     format!(
                         "cumulative spend ({total_wei} wei) exceeded multi-step budget ({} wei)",
@@ -359,7 +433,7 @@ pub fn synthesize_attack_witness(
                     )
                 };
 
-                let severance_plan = plan_severance(&chosen_indices, actions, &profiles);
+                let severance_plan = plan_severance(&chosen_indices, &profiles);
                 return Ok(BmcVerdict::WitnessFound(AttackWitness {
                     violated_invariant,
                     steps,
@@ -377,7 +451,6 @@ pub fn synthesize_attack_witness(
     })
 }
 
-/// Runs Layer 3 Dual-Cut graph verification followed by Layer 4 Z3 Bounded Model Checking.
 pub fn verify_workflow_end_to_end(
     graph: &WorkflowGraph,
     sink_artifacts: &[SinkArtifact],
@@ -385,7 +458,19 @@ pub fn verify_workflow_end_to_end(
     bmc_policy: &BmcPolicy,
 ) -> Result<FullVerificationReport, ProverError> {
     let graph_report = evaluate_dual_cut(graph, sink_artifacts)?;
-    let bmc_verdict = synthesize_attack_witness(candidate_actions, bmc_policy)?;
+    // Expand cross-domain key bindings onto every candidate action before Z3 BMC
+    let expanded_actions: Vec<CandidateAction> = candidate_actions
+        .iter()
+        .map(|a| {
+            let mut cloned = a.clone();
+            cloned.payload.granted_authority = a
+                .payload
+                .granted_authority
+                .resolve_implications(&graph.key_bindings);
+            cloned
+        })
+        .collect();
+    let bmc_verdict = synthesize_attack_witness(&expanded_actions, bmc_policy)?;
     Ok(FullVerificationReport {
         graph_report,
         bmc_verdict,

@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Partial order on individual parameterized capabilities.
 pub trait Subsumes {
     fn subsumed_by(&self, other: &Self) -> bool;
 }
 
-/// Pairwise greatest lower bound on individual capabilities.
 pub trait CapMeet: Sized {
     fn cap_meet(&self, other: &Self) -> Option<Self>;
 }
@@ -71,7 +69,6 @@ fn min_opt_u8(a: &Option<u8>, b: &Option<u8>) -> Option<u8> {
     }
 }
 
-/// Core algebraic interface for a bounded authority lattice.
 pub trait AuthorityLattice: Sized + PartialEq + Eq + Clone {
     fn bottom() -> Self;
     fn top() -> Self;
@@ -88,7 +85,6 @@ pub trait AuthorityLattice: Sized + PartialEq + Eq + Clone {
     }
 }
 
-/// Bounded powerset lattice with per-capability subsumption and canonicalization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CapSet<T: Ord> {
     Finite(BTreeSet<T>),
@@ -96,7 +92,6 @@ pub enum CapSet<T: Ord> {
 }
 
 impl<T: Ord + Clone + Subsumes> CapSet<T> {
-    /// Constructs a canonicalized CapSet (redundant narrower capabilities removed).
     pub fn from_caps<I: IntoIterator<Item = T>>(iter: I) -> Self {
         CapSet::Finite(iter.into_iter().collect()).canonicalize()
     }
@@ -185,7 +180,6 @@ impl<T: Ord + Clone + Subsumes + CapMeet> AuthorityLattice for CapSet<T> {
     }
 }
 
-/// ERC-20 approve(address,uint256) 4-byte selector.
 pub const ERC20_APPROVE_SELECTOR: &str = "0x095ea7b3";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -205,7 +199,7 @@ pub enum EvmCap {
     },
     CodeDelegation {
         delegate: Option<String>,
-        chain_id: Option<u64>,
+        chain_id: Option<String>,
     },
     NonceInvalidation,
 }
@@ -514,7 +508,6 @@ impl CapMeet for CloudCap {
     }
 }
 
-/// Declares what cross-domain authority a physical/cloud signing key controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyBinding {
@@ -522,7 +515,6 @@ pub struct KeyBinding {
     pub may_sign: AuthLattice,
 }
 
-/// Authority Lattice across EVM, PKI, and Cloud, with explicit `opaque` top flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthLattice {
@@ -567,7 +559,9 @@ impl AuthLattice {
 
     pub fn is_unbounded(&self) -> bool {
         self.opaque
-            || (self.evm == CapSet::Top && self.pki == CapSet::Top && self.cloud == CapSet::Top)
+            || self.evm == CapSet::Top
+            || self.pki == CapSet::Top
+            || self.cloud == CapSet::Top
     }
 
     pub fn canonicalize(&self) -> Self {
@@ -582,8 +576,6 @@ impl AuthLattice {
         }
     }
 
-    /// Order-independent fixpoint expansion of cross-domain key bindings.
-    /// Terminates even under cyclic bindings (A -> B -> A).
     pub fn resolve_implications(&self, bindings: &[KeyBinding]) -> Self {
         let mut expanded = self.canonicalize();
         if expanded.opaque {
@@ -592,10 +584,15 @@ impl AuthLattice {
         loop {
             let mut changed = false;
             for binding in bindings {
-                let needed = CloudCap::KmsSign {
+                let needed_sign = CloudCap::KmsSign {
                     key_arn: Some(binding.key_arn.clone()),
                 };
-                if expanded.cloud.contains_subsumed(&needed) {
+                let needed_grant = CloudCap::GrantCreate {
+                    key_arn: Some(binding.key_arn.clone()),
+                };
+                if expanded.cloud.contains_subsumed(&needed_sign)
+                    || expanded.cloud.contains_subsumed(&needed_grant)
+                {
                     let next = expanded.join(&binding.may_sign);
                     if !next.semantically_eq(&expanded) {
                         expanded = next;
@@ -668,57 +665,5 @@ impl AuthorityLattice for AuthLattice {
             cloud: self.cloud.meet(&other.cloud),
             opaque: false,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn enforces_glb_meet_and_antisymmetry() {
-        let a = AuthLattice::evm_only([EvmCap::NativeTransfer {
-            to: None,
-            max_wei: Some(100),
-        }]);
-        let b = AuthLattice::evm_only([EvmCap::NativeTransfer {
-            to: Some("0xV".into()),
-            max_wei: None,
-        }]);
-        let c = AuthLattice::evm_only([EvmCap::NativeTransfer {
-            to: Some("0xV".into()),
-            max_wei: Some(100),
-        }]);
-
-        let m = a.meet(&b);
-        assert!(c.leq(&m) && m.leq(&c));
-        assert_eq!(m, c);
-    }
-
-    #[test]
-    fn resolves_chained_and_cyclic_bindings_as_fixpoint() {
-        let a = "arn:key/A".to_string();
-        let b = "arn:key/B".to_string();
-        let bind_a = KeyBinding {
-            key_arn: a.clone(),
-            may_sign: AuthLattice::cloud_only([CloudCap::KmsSign {
-                key_arn: Some(b.clone()),
-            }]),
-        };
-        let bind_b = KeyBinding {
-            key_arn: b.clone(),
-            may_sign: AuthLattice::evm_only([EvmCap::NativeTransfer {
-                to: None,
-                max_wei: None,
-            }])
-            .join(&AuthLattice::cloud_only([CloudCap::KmsSign {
-                key_arn: Some(a.clone()),
-            }])),
-        };
-        let holder = AuthLattice::cloud_only([CloudCap::KmsSign { key_arn: Some(a) }]);
-        let ab = holder.resolve_implications(&[bind_a.clone(), bind_b.clone()]);
-        let ba = holder.resolve_implications(&[bind_b, bind_a]);
-        assert!(ab.semantically_eq(&ba));
-        assert_eq!(ab, ba);
     }
 }

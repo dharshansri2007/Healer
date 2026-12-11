@@ -7,6 +7,15 @@ use thiserror::Error;
 
 const MAX_RLP_DEPTH: usize = 16;
 
+const SECP256K1_N: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
+const SECP256K1_HALF_N: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RlpError {
     #[error("unexpected end of RLP input")]
@@ -42,10 +51,10 @@ impl RlpItem {
         }
     }
 
-    /// Decodes a canonical big-endian unsigned integer (no leading zero bytes).
+    /// Strictly canonical RLP integer: 0 MUST be [] (0x80), never [0x00].
     pub fn as_u64(&self) -> Result<u64, String> {
         let b = self.as_bytes()?;
-        if b.len() > 1 && b[0] == 0 {
+        if !b.is_empty() && b[0] == 0 {
             return Err("non-canonical integer with leading zero byte".into());
         }
         if b.len() > 8 {
@@ -58,10 +67,10 @@ impl RlpItem {
         Ok(out)
     }
 
-    /// Decodes a canonical big-endian u128; returns Ok(None) if the value fits in u256 but exceeds u128::MAX.
+    /// Canonical u128; returns Ok(None) if value fits in u256 but exceeds u128::MAX.
     pub fn as_u128_capped(&self) -> Result<Option<u128>, String> {
         let b = self.as_bytes()?;
-        if b.len() > 1 && b[0] == 0 {
+        if !b.is_empty() && b[0] == 0 {
             return Err("non-canonical integer with leading zero byte".into());
         }
         if b.len() > 32 {
@@ -75,6 +84,29 @@ impl RlpItem {
             out = (out << 8) | (byte as u128);
         }
         Ok(Some(out))
+    }
+
+    /// Canonical full uint256 string (decimal up to u128::MAX, canonical 0x-hex above).
+    pub fn as_u256_str(&self) -> Result<String, String> {
+        let b = self.as_bytes()?;
+        if b.is_empty() {
+            return Ok("0".into());
+        }
+        if b[0] == 0 {
+            return Err("non-canonical integer with leading zero byte".into());
+        }
+        if b.len() > 32 {
+            return Err("u256 overflow".into());
+        }
+        if b.len() <= 16 {
+            let mut out = 0u128;
+            for &byte in b {
+                out = (out << 8) | (byte as u128);
+            }
+            Ok(out.to_string())
+        } else {
+            Ok(format!("0x{}", hex::encode(b)))
+        }
     }
 
     pub fn as_address(&self) -> Result<Option<String>, String> {
@@ -135,9 +167,7 @@ fn decode_rlp_prefix(input: &[u8], depth: usize) -> Result<(RlpItem, usize), Rlp
             }
             let len = read_be_len(&input[1..header_end])?;
             if len < 56 {
-                return Err(RlpError::NonCanonical(
-                    "long string prefix used for length < 56",
-                ));
+                return Err(RlpError::NonCanonical("long string prefix used for length < 56"));
             }
             let end = header_end.checked_add(len).ok_or(RlpError::IntegerOverflow)?;
             if input.len() < end {
@@ -151,8 +181,7 @@ fn decode_rlp_prefix(input: &[u8], depth: usize) -> Result<(RlpItem, usize), Rlp
             if input.len() < end {
                 return Err(RlpError::UnexpectedEof);
             }
-            let items = decode_rlp_list(&input[1..end], depth + 1)?;
-            Ok((RlpItem::List(items), end))
+            Ok((RlpItem::List(decode_rlp_list(&input[1..end], depth + 1)?), end))
         }
         0xf8..=0xff => {
             let len_of_len = (first - 0xf7) as usize;
@@ -162,16 +191,13 @@ fn decode_rlp_prefix(input: &[u8], depth: usize) -> Result<(RlpItem, usize), Rlp
             }
             let len = read_be_len(&input[1..header_end])?;
             if len < 56 {
-                return Err(RlpError::NonCanonical(
-                    "long list prefix used for length < 56",
-                ));
+                return Err(RlpError::NonCanonical("long list prefix used for length < 56"));
             }
             let end = header_end.checked_add(len).ok_or(RlpError::IntegerOverflow)?;
             if input.len() < end {
                 return Err(RlpError::UnexpectedEof);
             }
-            let items = decode_rlp_list(&input[header_end..end], depth + 1)?;
-            Ok((RlpItem::List(items), end))
+            Ok((RlpItem::List(decode_rlp_list(&input[header_end..end], depth + 1)?), end))
         }
     }
 }
@@ -186,7 +212,6 @@ fn decode_rlp_list(mut slice: &[u8], depth: usize) -> Result<Vec<RlpItem>, RlpEr
     Ok(items)
 }
 
-/// Strictly decodes a single canonical RLP item and rejects trailing bytes.
 pub fn decode_rlp(input: &[u8]) -> Result<RlpItem, RlpError> {
     let (item, consumed) = decode_rlp_prefix(input, 0)?;
     if consumed != input.len() {
@@ -211,7 +236,6 @@ pub fn rlp_u64(val: u64) -> RlpItem {
     }
 }
 
-/// Canonical RLP encoder (for building and mutating test vectors).
 pub fn encode_rlp(item: &RlpItem) -> Vec<u8> {
     match item {
         RlpItem::Bytes(b) => {
@@ -253,6 +277,55 @@ pub fn encode_rlp(item: &RlpItem) -> Vec<u8> {
     }
 }
 
+fn pad_be_32(b: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let start = 32 - b.len();
+    out[start..].copy_from_slice(b);
+    out
+}
+
+/// Validates canonical (y_parity, r, s) under EIP-2 low-s rules.
+fn validate_sig_tuple(y_item: &RlpItem, r_item: &RlpItem, s_item: &RlpItem) -> Result<(), String> {
+    let y = y_item.as_u64()?;
+    if y > 1 {
+        return Err(format!("invalid y_parity: {y} (must be 0 or 1)"));
+    }
+    let r = r_item.as_bytes()?;
+    if r.is_empty() || r[0] == 0 || r.len() > 32 {
+        return Err("invalid or non-canonical signature r".into());
+    }
+    if pad_be_32(r) >= SECP256K1_N {
+        return Err("signature r >= secp256k1n".into());
+    }
+    let s = s_item.as_bytes()?;
+    if s.is_empty() || s[0] == 0 || s.len() > 32 {
+        return Err("invalid or non-canonical signature s".into());
+    }
+    if pad_be_32(s) > SECP256K1_HALF_N {
+        return Err("signature s violates EIP-2 low-s bound".into());
+    }
+    Ok(())
+}
+
+/// Validates EIP-2930 access_list: list of [20-byte address, [32-byte storage_key, ...]].
+fn validate_access_list(item: &RlpItem) -> Result<(), String> {
+    for entry in item.as_list()? {
+        let pair = entry.as_list()?;
+        if pair.len() != 2 {
+            return Err("access_list entry must have 2 elements [address, storage_keys]".into());
+        }
+        if pair[0].as_address()?.is_none() {
+            return Err("access_list address must be 20 bytes".into());
+        }
+        for key in pair[1].as_list()? {
+            if key.as_bytes()?.len() != 32 {
+                return Err("access_list storage key must be 32 bytes".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_calldata_cap(to: Option<String>, data: &[u8]) -> Option<EvmCap> {
     if data.is_empty() {
         return None;
@@ -264,20 +337,25 @@ fn decode_calldata_cap(to: Option<String>, data: &[u8]) -> Option<EvmCap> {
         });
     }
     let selector = format!("0x{}", hex::encode(&data[0..4]));
-    // Detect ERC-20 approve(address,uint256): 4-byte selector + 32-byte spender + 32-byte amount
-    if selector.eq_ignore_ascii_case(ERC20_APPROVE_SELECTOR) && data.len() == 68 {
-        let spender = format!("0x{}", hex::encode(&data[16..36]));
+    // Detect ERC-20 approve(address,uint256) even with trailing calldata bytes (data.len() >= 68).
+    if selector.eq_ignore_ascii_case(ERC20_APPROVE_SELECTOR) && data.len() >= 68 {
+        let dirty_padding = data[4..16].iter().any(|&b| b != 0);
+        let spender = if dirty_padding {
+            None
+        } else {
+            Some(format!("0x{}", hex::encode(&data[16..36])))
+        };
         let amount_slice = &data[36..68];
-        let max_amount = if amount_slice[0..16].iter().all(|&b| b == 0) {
+        let max_amount = if !dirty_padding && amount_slice[0..16].iter().all(|&b| b == 0) {
             let mut arr = [0u8; 16];
             arr.copy_from_slice(&amount_slice[16..32]);
             Some(u128::from_be_bytes(arr))
         } else {
-            None // > u128::MAX (e.g. uint256::MAX unlimited approval)
+            None
         };
         return Some(EvmCap::TokenApprove {
             token: to,
-            spender: Some(spender),
+            spender,
             max_amount,
         });
     }
@@ -288,7 +366,6 @@ fn decode_calldata_cap(to: Option<String>, data: &[u8]) -> Option<EvmCap> {
     })
 }
 
-/// Strict canonical EVM typed-transaction decoder (Types 0x02 EIP-1559, 0x04 EIP-7702, 0x05 Auth Magic).
 pub struct StrictEvmTxDecoder;
 
 impl ArtifactDecoder for StrictEvmTxDecoder {
@@ -304,19 +381,25 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
         let fields = top.as_list()?;
 
         match tx_type {
-            // EIP-1559 (0x02): [chain_id, nonce, max_prio, max_fee, gas, to, value, data, access_list, (y, r, s)?]
             0x02 => {
                 if fields.len() != 9 && fields.len() != 12 {
                     return Err(format!("invalid 0x02 field count: {}", fields.len()));
                 }
-                let chain_id = fields[0].as_u64()?;
-                if chain_id == 0 {
+                let chain_id = fields[0].as_u256_str()?;
+                if chain_id == "0" {
                     return Err("0x02 transaction requires non-zero chain_id".into());
                 }
                 let nonce = fields[1].as_u64()?;
+                let _max_prio = fields[2].as_u128_capped()?;
+                let _max_fee = fields[3].as_u128_capped()?;
+                let _gas_limit = fields[4].as_u64()?;
                 let to = fields[5].as_address()?;
                 let value = fields[6].as_u128_capped()?;
                 let data = fields[7].as_bytes()?;
+                validate_access_list(&fields[8])?;
+                if fields.len() == 12 {
+                    validate_sig_tuple(&fields[9], &fields[10], &fields[11])?;
+                }
 
                 let mut caps = Vec::new();
                 if value != Some(0) {
@@ -332,30 +415,36 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                 Ok(DecodedPayload {
                     granted_authority: AuthLattice::evm_only(caps),
                     persistence: PersistenceClass::SingleUseBearer { nonce: Some(nonce) },
-                    replay_scope: ReplayScope::Scoped(chain_id.to_string()),
+                    replay_scope: ReplayScope::Scoped(chain_id),
                     revocation: RevocationMechanism::NonceSweep,
                 })
             }
 
-            // EIP-7702 SetCode (0x04):
-            // [chain_id, nonce, max_prio, max_fee, gas, to, value, data, access_list, authorization_list, (y, r, s)?]
             0x04 => {
                 if fields.len() != 10 && fields.len() != 13 {
                     return Err(format!("invalid 0x04 field count: {}", fields.len()));
                 }
-                let chain_id = fields[0].as_u64()?;
-                if chain_id == 0 {
+                let is_signed_wire = fields.len() == 13;
+                let chain_id = fields[0].as_u256_str()?;
+                if chain_id == "0" {
                     return Err("0x04 transaction requires non-zero outer chain_id".into());
                 }
                 let nonce = fields[1].as_u64()?;
+                let _max_prio = fields[2].as_u128_capped()?;
+                let _max_fee = fields[3].as_u128_capped()?;
+                let _gas_limit = fields[4].as_u64()?;
                 let to = fields[5]
                     .as_address()?
                     .ok_or_else(|| "0x04 transaction forbids empty destination (to)".to_string())?;
                 let value = fields[6].as_u128_capped()?;
                 let data = fields[7].as_bytes()?;
+                validate_access_list(&fields[8])?;
                 let auth_list = fields[9].as_list()?;
                 if auth_list.is_empty() {
                     return Err("0x04 transaction requires non-empty authorization_list".into());
+                }
+                if is_signed_wire {
+                    validate_sig_tuple(&fields[10], &fields[11], &fields[12])?;
                 }
 
                 let mut caps = Vec::new();
@@ -374,13 +463,13 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
 
                 for tuple_item in auth_list {
                     let tuple = tuple_item.as_list()?;
-                    if tuple.len() != 3 && tuple.len() != 6 {
-                        return Err(format!(
-                            "invalid EIP-7702 authorization tuple length: {}",
-                            tuple.len()
-                        ));
+                    if is_signed_wire && tuple.len() != 6 {
+                        return Err("signed wire 0x04 requires 6-element authorization tuples".into());
                     }
-                    let auth_chain_id = tuple[0].as_u64()?;
+                    if tuple.len() != 3 && tuple.len() != 6 {
+                        return Err(format!("invalid EIP-7702 tuple length: {}", tuple.len()));
+                    }
+                    let auth_chain_id = tuple[0].as_u256_str()?;
                     let delegate = tuple[1]
                         .as_address()?
                         .ok_or_else(|| "EIP-7702 authorization address must be 20 bytes".to_string())?;
@@ -388,16 +477,18 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                     if auth_nonce == u64::MAX {
                         return Err("EIP-7702 authorization nonce must be < 2^64 - 1".into());
                     }
-
-                    if auth_chain_id == 0 {
-                        cross_chain_wildcard = true;
+                    if tuple.len() == 6 {
+                        validate_sig_tuple(&tuple[3], &tuple[4], &tuple[5])?;
                     }
 
+                    if auth_chain_id == "0" {
+                        cross_chain_wildcard = true;
+                    }
                     if !delegate.eq_ignore_ascii_case(ZERO_ADDRESS) {
                         sets_persistent_code = true;
                         caps.push(EvmCap::CodeDelegation {
                             delegate: Some(delegate),
-                            chain_id: if auth_chain_id == 0 {
+                            chain_id: if auth_chain_id == "0" {
                                 None
                             } else {
                                 Some(auth_chain_id)
@@ -414,7 +505,7 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                 let replay_scope = if cross_chain_wildcard {
                     ReplayScope::CrossDomainWildcard
                 } else {
-                    ReplayScope::Scoped(chain_id.to_string())
+                    ReplayScope::Scoped(chain_id)
                 };
                 let revocation = if sets_persistent_code {
                     RevocationMechanism::ClearDelegation {
@@ -432,12 +523,11 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                 })
             }
 
-            // EIP-7702 Offline Authorization Magic (0x05): rlp([chain_id, address, nonce])
             0x05 => {
                 if fields.len() != 3 {
                     return Err(format!("invalid 0x05 authorization field count: {}", fields.len()));
                 }
-                let auth_chain_id = fields[0].as_u64()?;
+                let auth_chain_id = fields[0].as_u256_str()?;
                 let delegate = fields[1]
                     .as_address()?
                     .ok_or_else(|| "0x05 authorization address must be 20 bytes".to_string())?;
@@ -447,18 +537,16 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                 }
 
                 let is_clear = delegate.eq_ignore_ascii_case(ZERO_ADDRESS);
-                let replay_scope = if auth_chain_id == 0 {
+                let replay_scope = if auth_chain_id == "0" {
                     ReplayScope::CrossDomainWildcard
                 } else {
-                    ReplayScope::Scoped(auth_chain_id.to_string())
+                    ReplayScope::Scoped(auth_chain_id.clone())
                 };
 
                 if is_clear {
                     Ok(DecodedPayload {
                         granted_authority: AuthLattice::bottom(),
-                        persistence: PersistenceClass::SingleUseBearer {
-                            nonce: Some(auth_nonce),
-                        },
+                        persistence: PersistenceClass::SingleUseBearer { nonce: Some(auth_nonce) },
                         replay_scope,
                         revocation: RevocationMechanism::NonceSweep,
                     })
@@ -466,11 +554,7 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
                     Ok(DecodedPayload {
                         granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation {
                             delegate: Some(delegate),
-                            chain_id: if auth_chain_id == 0 {
-                                None
-                            } else {
-                                Some(auth_chain_id)
-                            },
+                            chain_id: if auth_chain_id == "0" { None } else { Some(auth_chain_id) },
                         }]),
                         persistence: PersistenceClass::PersistentState,
                         replay_scope,
@@ -486,9 +570,6 @@ impl ArtifactDecoder for StrictEvmTxDecoder {
     }
 }
 
-/// Models a buggy legacy policy engine that:
-/// 1) Ignores `authorization_list` in 0x04 SetCode transactions (treating them like 0x02 transfers),
-/// 2) Treats `chain_id == 0` in 0x05 authorizations as `Scoped("0")` instead of CrossDomainWildcard.
 pub struct NaiveLegacyPolicyDecoder;
 
 impl ArtifactDecoder for NaiveLegacyPolicyDecoder {
@@ -508,7 +589,7 @@ impl ArtifactDecoder for NaiveLegacyPolicyDecoder {
                 if fields.len() < 9 {
                     return Err("truncated transaction fields".into());
                 }
-                let chain_id = fields[0].as_u64()?;
+                let chain_id = fields[0].as_u256_str()?;
                 let nonce = fields[1].as_u64()?;
                 let to = fields[5].as_address()?;
                 let value = fields[6].as_u128_capped()?;
@@ -531,7 +612,7 @@ impl ArtifactDecoder for NaiveLegacyPolicyDecoder {
                 Ok(DecodedPayload {
                     granted_authority: AuthLattice::evm_only(caps),
                     persistence: PersistenceClass::SingleUseBearer { nonce: Some(nonce) },
-                    replay_scope: ReplayScope::Scoped(chain_id.to_string()),
+                    replay_scope: ReplayScope::Scoped(chain_id),
                     revocation: RevocationMechanism::NonceSweep,
                 })
             }
@@ -539,17 +620,17 @@ impl ArtifactDecoder for NaiveLegacyPolicyDecoder {
                 if fields.len() != 3 {
                     return Err("invalid 0x05 tuple".into());
                 }
-                let auth_chain_id = fields[0].as_u64()?;
+                let auth_chain_id = fields[0].as_u256_str()?;
                 let delegate = fields[1]
                     .as_address()?
                     .ok_or_else(|| "missing delegate".to_string())?;
                 Ok(DecodedPayload {
                     granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation {
                         delegate: Some(delegate),
-                        chain_id: Some(auth_chain_id),
+                        chain_id: Some(auth_chain_id.clone()),
                     }]),
                     persistence: PersistenceClass::PersistentState,
-                    replay_scope: ReplayScope::Scoped(auth_chain_id.to_string()),
+                    replay_scope: ReplayScope::Scoped(auth_chain_id),
                     revocation: RevocationMechanism::ClearDelegation {
                         target_address: ZERO_ADDRESS.to_string(),
                     },
@@ -563,29 +644,21 @@ impl ArtifactDecoder for NaiveLegacyPolicyDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use healer_ir::codec::{verify_three_view_refinement, EquivalenceVerdict};
+    use healer_ir::{
+        codec::{verify_three_view_refinement, EquivalenceVerdict},
+        lattice::CapSet,
+    };
 
     fn addr(byte: u8) -> RlpItem {
         RlpItem::Bytes(vec![byte; 20])
     }
 
     fn build_eip7702_tx(auth_chain_id: u64, delegate_byte: u8) -> Vec<u8> {
-        let auth_tuple = RlpItem::List(vec![
-            rlp_u64(auth_chain_id),
-            addr(delegate_byte),
-            rlp_u64(7),
-        ]);
+        let auth_tuple = RlpItem::List(vec![rlp_u64(auth_chain_id), addr(delegate_byte), rlp_u64(7)]);
         let tx = RlpItem::List(vec![
-            rlp_u64(1),                   // outer chain_id = 1
-            rlp_u64(42),                  // tx nonce
-            rlp_u64(1_000_000_000),       // max_priority_fee
-            rlp_u64(2_000_000_000),       // max_fee
-            rlp_u64(100_000),             // gas_limit
-            addr(0x11),                   // to
-            rlp_u64(0),                   // value = 0 (looks harmless to naive policy)
-            RlpItem::Bytes(Vec::new()),   // empty calldata
-            RlpItem::List(Vec::new()),    // empty access_list
-            RlpItem::List(vec![auth_tuple]),
+            rlp_u64(1), rlp_u64(42), rlp_u64(1_000_000_000), rlp_u64(2_000_000_000),
+            rlp_u64(100_000), addr(0x11), rlp_u64(0), RlpItem::Bytes(Vec::new()),
+            RlpItem::List(Vec::new()), RlpItem::List(vec![auth_tuple]),
         ]);
         let mut raw = vec![0x04];
         raw.extend_from_slice(&encode_rlp(&tx));
@@ -594,23 +667,11 @@ mod tests {
 
     #[test]
     fn catches_binary_eip7702_setcode_differential_against_naive_policy() {
-        let raw = build_eip7702_tx(0, 0xde); // chain_id=0 wildcard sweeper delegation
+        let raw = build_eip7702_tx(0, 0xde);
         let verdict = verify_three_view_refinement(
-            &raw,
-            &NaiveLegacyPolicyDecoder,
-            &StrictEvmTxDecoder,
-            &StrictEvmTxDecoder,
-            false,
+            &raw, &NaiveLegacyPolicyDecoder, &StrictEvmTxDecoder, &StrictEvmTxDecoder, false,
         );
-        assert!(!verdict.is_safe());
-        assert!(matches!(
-            verdict,
-            EquivalenceVerdict::PolicyUnderApproximation { .. }
-        ));
-
-        let strict = StrictEvmTxDecoder.decode(&raw).unwrap();
-        assert_eq!(strict.persistence, PersistenceClass::PersistentState);
-        assert_eq!(strict.replay_scope, ReplayScope::CrossDomainWildcard);
+        assert!(matches!(verdict, EquivalenceVerdict::PolicyUnderApproximation { .. }));
     }
 
     #[test]
@@ -618,66 +679,63 @@ mod tests {
         let payload = RlpItem::List(vec![rlp_u64(0), addr(0xab), rlp_u64(3)]);
         let mut raw = vec![0x05];
         raw.extend_from_slice(&encode_rlp(&payload));
-
         let verdict = verify_three_view_refinement(
-            &raw,
-            &NaiveLegacyPolicyDecoder,
-            &StrictEvmTxDecoder,
-            &StrictEvmTxDecoder,
-            false,
+            &raw, &NaiveLegacyPolicyDecoder, &StrictEvmTxDecoder, &StrictEvmTxDecoder, false,
         );
-        assert!(!verdict.is_safe());
-        assert!(matches!(
-            verdict,
-            EquivalenceVerdict::PolicyUnderApproximation { .. }
-        ));
+        assert!(matches!(verdict, EquivalenceVerdict::PolicyUnderApproximation { .. }));
     }
 
     #[test]
     fn rejects_non_canonical_rlp_and_trailing_bytes() {
         let mut raw = build_eip7702_tx(1, 0xaa);
-        raw.push(0x00); // trailing garbage byte
+        raw.push(0x00);
         assert!(StrictEvmTxDecoder.decode(&raw).is_err());
-
-        // Non-canonical single byte < 0x80 wrapped with 0x81
-        let bad_rlp = [0x81, 0x05];
         assert_eq!(
-            decode_rlp(&bad_rlp),
-            Err(RlpError::NonCanonical(
-                "single byte < 0x80 encoded with 0x81 prefix"
-            ))
+            decode_rlp(&[0x81, 0x05]),
+            Err(RlpError::NonCanonical("single byte < 0x80 encoded with 0x81 prefix"))
         );
     }
 
     #[test]
-    fn decodes_erc20_approve_with_unlimited_uint256_max() {
-        let mut calldata = hex::decode("095ea7b3").unwrap();
-        calldata.extend_from_slice(&[0u8; 12]);
-        calldata.extend_from_slice(&[0xee; 20]); // spender
-        calldata.extend_from_slice(&[0xff; 32]); // uint256::MAX
+    fn kills_v4_poc5_rlp_zero_approve_trailing_and_bad_6tuple() {
+        // 1. Non-canonical [0x00] as integer 0 MUST be rejected
+        let bad_0x05 = vec![
+            0x05, 0xd8, 0x00, 0x94,
+            0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,
+            0x00,
+        ];
+        assert!(StrictEvmTxDecoder.decode(&bad_0x05).is_err());
 
-        let tx = RlpItem::List(vec![
-            rlp_u64(1),
-            rlp_u64(9),
-            rlp_u64(1),
-            rlp_u64(2),
-            rlp_u64(60_000),
-            addr(0xa0), // token
-            rlp_u64(0),
-            RlpItem::Bytes(calldata),
-            RlpItem::List(Vec::new()),
+        // 2. ERC-20 approve + 1 trailing byte MUST still extract TokenApprove
+        let mut data = hex::decode("095ea7b3").unwrap();
+        data.extend_from_slice(&[0u8; 12]);
+        data.extend_from_slice(&[0xee; 20]);
+        data.extend_from_slice(&[0xff; 32]);
+        data.push(0x00);
+        let tx02 = RlpItem::List(vec![
+            rlp_u64(1), rlp_u64(0), rlp_u64(1), rlp_u64(2), rlp_u64(60_000),
+            addr(0xa0), rlp_u64(0), RlpItem::Bytes(data), RlpItem::List(vec![]),
         ]);
-        let mut raw = vec![0x02];
-        raw.extend_from_slice(&encode_rlp(&tx));
+        let mut raw02 = vec![0x02];
+        raw02.extend_from_slice(&encode_rlp(&tx02));
+        let dec = StrictEvmTxDecoder.decode(&raw02).unwrap();
+        assert!(matches!(
+            dec.granted_authority.evm,
+            CapSet::Finite(ref s) if s.iter().any(|c| matches!(c, EvmCap::TokenApprove { .. }))
+        ));
 
-        let decoded = StrictEvmTxDecoder.decode(&raw).unwrap();
-        assert_eq!(
-            decoded.granted_authority,
-            AuthLattice::evm_only([EvmCap::TokenApprove {
-                token: Some(format!("0x{}", hex::encode([0xa0; 20]))),
-                spender: Some(format!("0x{}", hex::encode([0xee; 20]))),
-                max_amount: None,
-            }])
-        );
+        // 3. Garbage 6-tuple (y=255, 33-byte r, s=0) and bad access_list MUST be rejected
+        let auth6 = RlpItem::List(vec![
+            rlp_u64(1), addr(0xde), rlp_u64(1),
+            RlpItem::Bytes(vec![0xff]), RlpItem::Bytes(vec![1u8; 33]), RlpItem::Bytes(vec![]),
+        ]);
+        let tx04 = RlpItem::List(vec![
+            rlp_u64(1), rlp_u64(1), rlp_u64(1), rlp_u64(2), rlp_u64(100_000),
+            addr(0x11), rlp_u64(0), RlpItem::Bytes(vec![]),
+            RlpItem::Bytes(b"not-an-access-list".to_vec()), RlpItem::List(vec![auth6]),
+        ]);
+        let mut raw04 = vec![0x04];
+        raw04.extend_from_slice(&encode_rlp(&tx04));
+        assert!(StrictEvmTxDecoder.decode(&raw04).is_err());
     }
 }

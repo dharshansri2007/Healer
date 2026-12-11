@@ -82,6 +82,7 @@ pub struct BijectionReport {
     pub spki_mismatches: Vec<String>,
     pub weak_keys: Vec<String>,
     pub unscanned_private_keys: Vec<String>,
+    pub unscanned_public_keys: Vec<String>,
 }
 
 impl BijectionReport {
@@ -92,6 +93,7 @@ impl BijectionReport {
             && self.spki_mismatches.is_empty()
             && self.weak_keys.is_empty()
             && self.unscanned_private_keys.is_empty()
+            && self.unscanned_public_keys.is_empty()
     }
 }
 
@@ -160,6 +162,8 @@ pub fn verify_inventory_bijection(
     let mut seen_keys: HashMap<String, usize> = HashMap::new();
     let mut scanned_pairs: HashSet<String> = HashSet::new();
     let mut private_keys: Vec<(String, String)> = Vec::new();
+    let mut public_keys: Vec<(String, String)> = Vec::new();
+    let mut pair_points: HashMap<String, PublicKey> = HashMap::new();
 
     for obj in observed {
         let key = record_key(&obj.object_class, &obj.label, &obj.id_hex);
@@ -168,19 +172,29 @@ pub fn verify_inventory_bijection(
 
         if obj.object_class == "PRIVATE_KEY" {
             private_keys.push((key.clone(), pair.clone()));
+        } else if obj.object_class == "PUBLIC_KEY" {
+            public_keys.push((key.clone(), pair.clone()));
         }
 
-        // Validate EC_PARAMS curve OID whenever present (defaults to P-384 unless manifest overrides)
-        if let Some(actual_params) = &obj.ec_params_hex {
-            let expected_params = expected_map
-                .get(&key)
-                .and_then(|e| e.expected_ec_params_hex.as_deref())
-                .unwrap_or(P384_OID_DER_HEX);
-            if !actual_params.trim().eq_ignore_ascii_case(expected_params.trim()) {
+        // Validate EC_PARAMS curve OID: fail closed if manifest pins it and HSM returns None
+        let pinned_params = expected_map
+            .get(&key)
+            .and_then(|e| e.expected_ec_params_hex.as_deref());
+        match (&obj.ec_params_hex, pinned_params) {
+            (Some(actual_params), _) => {
+                let expected_params = pinned_params.unwrap_or(P384_OID_DER_HEX);
+                if !actual_params.trim().eq_ignore_ascii_case(expected_params.trim()) {
+                    report.policy_violations.push(format!(
+                        "{key} CKA_EC_PARAMS '{actual_params}' does not match expected '{expected_params}'"
+                    ));
+                }
+            }
+            (None, Some(expected_params)) => {
                 report.policy_violations.push(format!(
-                    "{key} CKA_EC_PARAMS '{actual_params}' does not match expected '{expected_params}'"
+                    "{key} missing CKA_EC_PARAMS on HSM (manifest pins '{expected_params}')"
                 ));
             }
+            (None, None) => {}
         }
 
         // Parse and validate CKA_EC_POINT on EVERY object that carries one (even if manifest doesn't pin)
@@ -192,6 +206,15 @@ pub fn verify_inventory_bijection(
         }
 
         if let Some(Ok(pk)) = &parsed_actual_pk {
+            if let Some(prev_pk) = pair_points.get(&pair) {
+                if prev_pk != pk {
+                    report.spki_mismatches.push(format!(
+                        "{key} CKA_EC_POINT disagrees with paired object for '{pair}'"
+                    ));
+                }
+            } else {
+                pair_points.insert(pair.clone(), *pk);
+            }
             if let Some(table) = dlp_table {
                 report.dlp_scanned_keys += 1;
                 scanned_pairs.insert(pair);
@@ -284,6 +307,11 @@ pub fn verify_inventory_bijection(
                 report.unscanned_private_keys.push(priv_key);
             }
         }
+        for (pub_key, pair) in public_keys {
+            if !scanned_pairs.contains(&pair) {
+                report.unscanned_public_keys.push(pub_key);
+            }
+        }
     }
 
     for (k, count) in &seen_keys {
@@ -355,12 +383,11 @@ pub fn read_pkcs11_inventory(
     let mut records = Vec::with_capacity(handles.len());
 
     for handle in handles {
-        let mut obj_class = "UNKNOWN".to_string();
-        if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::Class]) {
-            if let Some(Attribute::Class(c)) = attrs.first() {
-                obj_class = class_name(*c);
-            }
-        }
+        let class_attrs = session.get_attributes(handle, &[AttributeType::Class])?;
+        let obj_class = match class_attrs.first() {
+            Some(Attribute::Class(c)) => class_name(*c),
+            _ => "UNKNOWN".to_string(),
+        };
 
         let mut label = String::new();
         if let Ok(attrs) = session.get_attributes(handle, &[AttributeType::Label]) {

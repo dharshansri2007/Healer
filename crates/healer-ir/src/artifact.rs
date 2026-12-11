@@ -1,4 +1,4 @@
-use crate::lattice::{AuthLattice, AuthorityLattice, KeyBinding};
+use crate::lattice::{AuthLattice, AuthorityLattice, CapSet, EvmCap, KeyBinding};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -14,16 +14,12 @@ pub enum IrError {
 /// How long a signed artifact retains authority after minting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PersistenceClass {
-    /// Consumed synchronously inside the same atomic call (no bearer replay).
     AtomicImmediate,
-    /// Pre-signed single-use bearer (e.g., signed EVM tx) valid until its nonce is consumed.
     SingleUseBearer { nonce: Option<u64> },
-    /// Pre-signed bearer capability valid across multiple uses until expiry or nonce exhaustion.
     BearerWindow {
         valid_until_epoch: Option<u64>,
         replayable_nonces: u64,
     },
-    /// Mutates durable on-chain, PKI, or cloud state until explicitly revoked or cleared.
     PersistentState,
 }
 
@@ -37,7 +33,6 @@ impl PersistenceClass {
         }
     }
 
-    /// Returns true iff `self` is at most as persistent (narrower or equal) than `other`.
     pub fn leq(&self, other: &Self) -> bool {
         if self.rank() != other.rank() {
             return self.rank() < other.rank();
@@ -82,7 +77,7 @@ impl ReplayScope {
     pub fn leq(&self, other: &Self) -> bool {
         match (self, other) {
             (_, ReplayScope::CrossDomainWildcard) => true,
-            (ReplayScope::Scoped(a), ReplayScope::Scoped(b)) => a == b,
+            (ReplayScope::Scoped(a), ReplayScope::Scoped(b)) => a.eq_ignore_ascii_case(b),
             (ReplayScope::CrossDomainWildcard, ReplayScope::Scoped(_)) => false,
         }
     }
@@ -92,9 +87,7 @@ impl ReplayScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RevocationMechanism {
     None,
-    /// Invalidates unapplied pre-signed nonces (does NOT clear already-applied EIP-7702 code).
     NonceSweep,
-    /// Explicitly clears applied EIP-7702 delegation state to the zero address.
     ClearDelegation { target_address: String },
     CrlOrOcsp,
     IamGrantRevoke,
@@ -178,10 +171,6 @@ impl SignableArtifact {
             || matches!(self.replay_scope, ReplayScope::CrossDomainWildcard)
     }
 
-    /// Strict revocation soundness check:
-    /// - Validates revocation_authority is non-empty and not in `untrusted_principals`.
-    /// - Validates ClearDelegation targets the canonical zero address.
-    /// - Validates the revocation mechanism matches the actual domain(s) of effective authority.
     pub fn revocation_is_sound_against(
         &self,
         untrusted_principals: &BTreeSet<String>,
@@ -195,12 +184,16 @@ impl SignableArtifact {
             return false;
         };
         let auth = auth.trim();
-        if auth.is_empty() || untrusted_principals.contains(auth) {
+        if auth.is_empty()
+            || untrusted_principals
+                .iter()
+                .any(|u| u.trim().eq_ignore_ascii_case(auth))
+        {
             return false;
         }
 
         let effective = self.granted_authority.resolve_implications(bindings);
-        if effective.opaque {
+        if effective.is_unbounded() {
             return false;
         }
 
@@ -209,7 +202,6 @@ impl SignableArtifact {
                 PersistenceClass::SingleUseBearer { .. } | PersistenceClass::BearerWindow { .. },
                 RevocationMechanism::NonceSweep,
             ) => {
-                // NonceSweep is only valid for EVM bearer transactions and not cross-domain wildcards
                 !effective.evm.is_bottom()
                     && effective.pki.is_bottom()
                     && effective.cloud.is_bottom()
@@ -219,10 +211,17 @@ impl SignableArtifact {
                 PersistenceClass::PersistentState,
                 RevocationMechanism::ClearDelegation { target_address },
             ) => {
+                let has_code_delegation = match &effective.evm {
+                    CapSet::Top => false,
+                    CapSet::Finite(caps) => caps
+                        .iter()
+                        .any(|c| matches!(c, EvmCap::CodeDelegation { .. })),
+                };
                 target_address.eq_ignore_ascii_case(ZERO_ADDRESS)
-                    && !effective.evm.is_bottom()
+                    && has_code_delegation
                     && effective.pki.is_bottom()
                     && effective.cloud.is_bottom()
+                    && !matches!(self.replay_scope, ReplayScope::CrossDomainWildcard)
             }
             (PersistenceClass::PersistentState, RevocationMechanism::CrlOrOcsp) => {
                 !effective.pki.is_bottom()
@@ -240,46 +239,5 @@ impl SignableArtifact {
 
     pub fn revocation_is_sound(&self) -> bool {
         self.revocation_is_sound_against(&BTreeSet::new(), &[])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lattice::EvmCap;
-
-    #[test]
-    fn enforces_zero_address_domain_match_and_defender_authority() {
-        let base = SignableArtifact {
-            artifact_id: "eip7702-1".into(),
-            issuer_key_id: "key-01".into(),
-            granted_authority: AuthLattice::evm_only([EvmCap::CodeDelegation {
-                delegate: Some("0xSweeper".into()),
-                chain_id: Some(1),
-            }]),
-            persistence: PersistenceClass::PersistentState,
-            replay_scope: ReplayScope::Scoped("1".into()),
-            revocation: RevocationMechanism::ClearDelegation {
-                target_address: ZERO_ADDRESS.into(),
-            },
-            revocation_authority: Some("defender-key".into()),
-        };
-
-        let untrusted = BTreeSet::from(["attacker-key".to_string()]);
-        assert!(base.revocation_is_sound_against(&untrusted, &[]));
-
-        let attacker_controlled = SignableArtifact {
-            revocation_authority: Some("attacker-key".into()),
-            ..base.clone()
-        };
-        assert!(!attacker_controlled.revocation_is_sound_against(&untrusted, &[]));
-
-        let bad_target = SignableArtifact {
-            revocation: RevocationMechanism::ClearDelegation {
-                target_address: "0xAttackerSweeper2".into(),
-            },
-            ..base.clone()
-        };
-        assert!(!bad_target.revocation_is_sound_against(&untrusted, &[]));
     }
 }

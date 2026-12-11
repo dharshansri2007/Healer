@@ -287,6 +287,8 @@ fn main() -> ExitCode {
                     );
                     if graph_ok && bmc_ok {
                         ExitCode::SUCCESS
+                    } else if out.formal_verification.graph_report.verdict == DualCutVerdict::NoCoverage && bmc_ok {
+                        ExitCode::from(2)
                     } else {
                         ExitCode::from(1)
                     }
