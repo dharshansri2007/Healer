@@ -121,23 +121,43 @@ impl DiagnosticPlugin for AuthorityR0Plugin {
         let content_peps: BTreeSet<&str> = g.content_validating_peps.iter().map(String::as_str).collect();
         let sinks: BTreeSet<&str> = g.sign_sinks.iter().map(String::as_str).collect();
 
+        // Out-degree normalized transmission; content-validating PEPs sever unvalidated flow (0.0)
+        let mut out_deg: BTreeMap<&str, usize> = BTreeMap::new();
+        for (u, _) in g.control_edges.iter().chain(&g.write_edges).chain(&g.read_edges) {
+            *out_deg.entry(u.as_str()).or_insert(0) += 1;
+        }
+        let mut unvalidated_edges = 0usize;
+        let mut content_pep_blocks = 0usize;
         for (u, v) in g.control_edges.iter().chain(&g.write_edges).chain(&g.read_edges) {
             if let (Some(&i), Some(&j)) = (idx_map.get(u), idx_map.get(v)) {
-                let weight = if content_peps.contains(v.as_str()) { 0.15 } else { 0.85 };
-                mat[j][i] = mat[j][i].max(weight);
+                if content_peps.contains(u.as_str()) || content_peps.contains(v.as_str()) {
+                    content_pep_blocks += 1;
+                } else {
+                    unvalidated_edges += 1;
+                    let deg = (*out_deg.get(u.as_str()).unwrap_or(&1)).max(1) as f64;
+                    mat[j][i] = mat[j][i].max(1.0 / deg);
+                }
             }
         }
 
-        // Amplification on signing sinks from persistent / cross-chain wildcard actions
-        let mut sink_amp = 0.25f64;
+        // Structurally derived sink amplification: pending nonce window + cross-chain fanout
+        let mut pending_nonces_total = 0usize;
+        let mut chain_fanout = 1.0f64;
+        let mut has_persistent = false;
         for act in &req.candidate_actions {
+            pending_nonces_total += act.pending_nonces.len();
             if act.payload.persistence == PersistenceClass::PersistentState {
-                sink_amp = sink_amp.max(1.25);
+                has_persistent = true;
             }
             if act.payload.replay_scope == ReplayScope::CrossDomainWildcard {
-                sink_amp = sink_amp.max(2.0);
+                chain_fanout = 2.0; // >=2 EVM chains reachable under chain_id=0 wildcard
             }
         }
+        let sink_amp = if has_persistent || chain_fanout > 1.0 {
+            (1.0 + (pending_nonces_total as f64) * 0.25) * chain_fanout
+        } else {
+            0.0
+        };
         for s in &sinks {
             if let Some(&i) = idx_map.get(*s) {
                 mat[i][i] = mat[i][i].max(sink_amp);
@@ -175,7 +195,7 @@ impl DiagnosticPlugin for AuthorityR0Plugin {
             severity: severity.into(),
             score: (r0 / 2.5).min(1.0),
             summary: format!("Authority spread spectral radius R0 = {r0:.2} ({regime})."),
-            details: json!({ "r0": (r0 * 1000.0).round() / 1000.0, "regime": regime, "nodes": n }),
+            details: json!({ "r0": (r0 * 1000.0).round() / 1000.0, "regime": regime, "nodes": n, "unvalidated_edges": unvalidated_edges, "content_pep_blocks": content_pep_blocks, "pending_nonces_total": pending_nonces_total, "chain_fanout": chain_fanout }),
         })
     }
 }

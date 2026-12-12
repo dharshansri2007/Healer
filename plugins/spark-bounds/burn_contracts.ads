@@ -11,4 +11,9 @@ package Burn_Contracts with SPARK_Mode => On is
        Pre  => Tuple_Count <= Max_Tuples,
        Post => Compute_Burn_Gas'Result <= Max_Block_Gas
                and then Compute_Burn_Gas'Result >= Base_Gas;
+
+   function Next_Safe_Nonce (Max_Pending : Unsigned_64) return Unsigned_64
+     with
+       Pre  => Max_Pending < Unsigned_64'Last,
+       Post => Next_Safe_Nonce'Result > Max_Pending;
 end Burn_Contracts;

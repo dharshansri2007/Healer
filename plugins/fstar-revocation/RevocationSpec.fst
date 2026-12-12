@@ -17,6 +17,11 @@ let apply_clear_0x04 (s: delegation_state) : Tot (s': delegation_state{is_severe
   | ActiveDelegation -> ClearedByZero
   | ClearedByZero -> ClearedByZero
 
+let evaluate_workflow_state (has_persistent: bool) (has_clear_tx: bool) : Tot delegation_state =
+  if not has_persistent then Clean
+  else if has_clear_tx then apply_clear_0x04 ActiveDelegation
+  else ActiveDelegation
+
 let nonce_burn_invalidates_window
     (presigned_max: nat)
     (burn_target: nat{burn_target >= presigned_max})
