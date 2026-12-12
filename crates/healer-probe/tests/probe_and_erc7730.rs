@@ -58,3 +58,22 @@ fn w1_erc7730_finds_human_rendering_collision_confirmed_by_revm() {
     assert_eq!(witness.safe_revm_effect.erc20_allowance_granted, None);
     assert!(witness.malicious_revm_effect.erc20_allowance_granted.is_some());
 }
+
+#[test]
+fn subprocess_policy_oracle_probes_external_python_engine() {
+    use healer_probe::cegis::SubprocessPolicyOracle;
+
+    let script = format!("{}/../../harnesses/mock_external_policy.py", env!("CARGO_MANIFEST_DIR"));
+    let oracle = SubprocessPolicyOracle::new(format!("python3 {script}"), 5_000);
+    let report = learn_and_probe_oracle(&oracle, 1_000_000_000_000_000, 64).unwrap();
+
+    assert!(report.queries_issued <= 40);
+    assert!(report
+        .confirmed_bypasses
+        .iter()
+        .any(|b| b.revm_effect.delegation_installed.is_some()));
+    assert!(report
+        .confirmed_bypasses
+        .iter()
+        .any(|b| b.revm_effect.erc20_allowance_granted.is_some()));
+}

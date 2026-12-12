@@ -402,3 +402,74 @@ pub fn learn_and_probe_oracle(
         confirmed_bypasses,
     })
 }
+
+/// External black-box signing policy oracle backed by any local command/binary.
+/// Passes raw tx hex (`0x...`) via both stdin and `HEALER_TX_HEX`.
+/// Exit code 0 = allow; non-zero, spawn failure, or timeout = deny (fail-closed).
+pub struct SubprocessPolicyOracle {
+    pub cmd: String,
+    pub timeout_ms: u64,
+}
+
+impl SubprocessPolicyOracle {
+    pub fn new(cmd: impl Into<String>, timeout_ms: u64) -> Self {
+        Self {
+            cmd: cmd.into(),
+            timeout_ms,
+        }
+    }
+}
+
+impl PolicyOracle for SubprocessPolicyOracle {
+    fn name(&self) -> &str {
+        &self.cmd
+    }
+
+    fn allows(&self, raw_tx: &[u8]) -> bool {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let tx_hex = format!("0x{}", hex::encode(raw_tx));
+        let mut child = match Command::new("sh")
+            .arg("-c")
+            .arg(&self.cmd)
+            .env("HEALER_TX_HEX", &tx_hex)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(tx_hex.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(1));
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    }
+}

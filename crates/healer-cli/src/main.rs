@@ -8,7 +8,7 @@ use healer_ml::{
     model::{train_from_jsonl, TriageModel},
 };
 use healer_probe::{
-    cegis::{learn_and_probe_oracle, DecoderPolicyOracle, FlawedTransferOnlyEngine, PolicyOracle},
+    cegis::{learn_and_probe_oracle, DecoderPolicyOracle, FlawedTransferOnlyEngine, PolicyOracle, SubprocessPolicyOracle},
     erc7730::{find_erc7730_rendering_collision, Erc7730Descriptor},
 };
 use healer_prover::{
@@ -91,9 +91,17 @@ enum Commands {
     },
     /// Active Z3 CEGIS black-box policy learner + revm-confirmed bypass synthesizer
     ProbePolicy {
-        /// Target oracle: "flawed-transfer-only" or "naive-legacy"
+        /// Target oracle: "flawed-transfer-only" or "naive-legacy" (ignored when --cmd is set)
         #[arg(long, default_value = "flawed-transfer-only")]
         oracle: String,
+
+        /// External black-box policy command (receives 0x... tx hex on stdin & HEALER_TX_HEX; exit 0 = allow)
+        #[arg(long)]
+        cmd: Option<String>,
+
+        /// Per-query timeout in milliseconds for --cmd (fail-closed deny on timeout)
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
 
         #[arg(long, default_value_t = 1_000_000_000_000_000)]
         max_eth_wei: u128,
@@ -448,16 +456,22 @@ fn main() -> ExitCode {
         }
         Commands::ProbePolicy {
             oracle,
+            cmd,
+            timeout_ms,
             max_eth_wei,
             max_queries,
             out_fixtures,
         } => {
-            let boxed: Box<dyn PolicyOracle> = match oracle.as_str() {
-                "flawed-transfer-only" => Box::new(FlawedTransferOnlyEngine { max_eth_wei }),
-                "naive-legacy" => Box::new(DecoderPolicyOracle(NaiveLegacyPolicyDecoder)),
-                other => {
-                    eprintln!("[ERROR] Unknown oracle '{other}'. Use 'flawed-transfer-only' or 'naive-legacy'.");
-                    return ExitCode::from(2);
+            let boxed: Box<dyn PolicyOracle> = if let Some(command) = cmd {
+                Box::new(SubprocessPolicyOracle::new(command, timeout_ms))
+            } else {
+                match oracle.as_str() {
+                    "flawed-transfer-only" => Box::new(FlawedTransferOnlyEngine { max_eth_wei }),
+                    "naive-legacy" => Box::new(DecoderPolicyOracle(NaiveLegacyPolicyDecoder)),
+                    other => {
+                        eprintln!("[ERROR] Unknown oracle '{other}'. Use 'flawed-transfer-only', 'naive-legacy', or --cmd.");
+                        return ExitCode::from(2);
+                    }
                 }
             };
 
