@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["plugins"]
+default = ["plugins", "tui"]
 plugins = ["dep:healer-plugins"]
+tui = ["dep:ratatui", "dep:crossterm"]
 
 [dependencies]
+crossterm = { version = "0.28", optional = true }
+ratatui = { version = "0.29", optional = true }
 clap = { version = "4.6.10", features = ["derive"] }
 healer-graph = { version = "0.1.0", path = "../healer-graph" }
 healer-ir = { version = "0.1.0", path = "../healer-ir" }

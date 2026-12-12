@@ -1,3 +1,5 @@
+#[cfg(feature = "tui")]
+mod tui;
 mod fuzzer;
 
 use clap::{Parser, Subcommand};
@@ -134,6 +136,15 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         action: PluginCommands,
+    },
+    /// Launch interactive terminal GUI (TUI) for Verify, Severance, Active Probe & Polyglot Plugins
+    #[cfg(feature = "tui")]
+    Tui {
+        #[arg(long, default_value = "fixtures")]
+        fixtures_dir: PathBuf,
+
+        #[arg(long, default_value = "plugins")]
+        plugins_dir: PathBuf,
     },
 }
 
@@ -664,6 +675,17 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+            }
+        },
+        #[cfg(feature = "tui")]
+        Commands::Tui {
+            fixtures_dir,
+            plugins_dir,
+        } => match tui::run_tui(fixtures_dir, plugins_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] TUI failed: {e}");
+                ExitCode::from(2)
             }
         },
     }
