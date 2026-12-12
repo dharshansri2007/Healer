@@ -8,7 +8,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 healer-graph = { version = "0.1.0", path = "../healer-graph" }
 healer-ir = { version = "0.1.0", path = "../healer-ir" }
 healer-ml = { version = "0.1.0", path = "../healer-ml" }
+healer-probe = { version = "0.1.0", path = "../healer-probe" }
 healer-prover = { version = "0.1.0", path = "../healer-prover" }
+healer-sever = { version = "0.1.0", path = "../healer-sever" }
 hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

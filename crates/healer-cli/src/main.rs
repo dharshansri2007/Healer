@@ -7,17 +7,22 @@ use healer_ml::{
     brief::{generate_advisory_triage, AdvisoryTriageReport},
     model::{train_from_jsonl, TriageModel},
 };
+use healer_probe::{
+    cegis::{learn_and_probe_oracle, DecoderPolicyOracle, FlawedTransferOnlyEngine, PolicyOracle},
+    erc7730::{find_erc7730_rendering_collision, Erc7730Descriptor},
+};
 use healer_prover::{
     bmc::{verify_workflow_end_to_end, BmcPolicy, BmcVerdict, CandidateAction, FullVerificationReport},
     evm_codec::{NaiveLegacyPolicyDecoder, StrictEvmTxDecoder},
 };
+use healer_sever::synth::{synthesize_and_verify_severance, SeveranceContext};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(
     name = "healer",
-    about = "HEALER — Formal Verification, Input Provenance & Severance CLI"
+    about = "HEALER — Formal Verification, Input Provenance, Probing & Severance CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -68,6 +73,43 @@ enum Commands {
         #[arg(long, default_value = "models/triage_weights.json")]
         model: PathBuf,
     },
+    /// Synthesize canonical unsigned severance transactions (Layer 5) and verify post-severance Z3 UNSAT
+    Sever {
+        #[arg(long)]
+        workflow: PathBuf,
+
+        /// Optional SeveranceContext JSON path (falls back to default victim/chain flags if omitted)
+        #[arg(long)]
+        context: Option<PathBuf>,
+
+        #[arg(long, default_value = "0x1111111111111111111111111111111111111111")]
+        victim: String,
+
+        /// Comma-separated active chain IDs for wildcard chain_id=0 clearance
+        #[arg(long, default_value = "1,10")]
+        chains: String,
+    },
+    /// Active Z3 CEGIS black-box policy learner + revm-confirmed bypass synthesizer
+    ProbePolicy {
+        /// Target oracle: "flawed-transfer-only" or "naive-legacy"
+        #[arg(long, default_value = "flawed-transfer-only")]
+        oracle: String,
+
+        #[arg(long, default_value_t = 1_000_000_000_000_000)]
+        max_eth_wei: u128,
+
+        #[arg(long, default_value_t = 64)]
+        max_queries: usize,
+
+        /// Optional JSON path to export confirmed bypass witnesses as concrete fixtures
+        #[arg(long)]
+        out_fixtures: Option<PathBuf>,
+    },
+    /// Search an ERC-7730 wallet display descriptor for Z3 + revm rendering collisions
+    ProbeErc7730 {
+        #[arg(long)]
+        descriptor: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -90,6 +132,25 @@ struct FullTriageOutput {
 fn load_bundle(path: &PathBuf) -> Result<WorkflowBundle, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid workflow bundle JSON: {e}"))
+}
+
+fn default_severance_context(victim: String, chains_csv: &str) -> Result<SeveranceContext, String> {
+    let active_chain_ids: Vec<u64> = chains_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse::<u64>().map_err(|_| format!("invalid chain id '{s}'")))
+        .collect::<Result<_, _>>()?;
+    let victim_nonces: BTreeMap<u64, u64> = active_chain_ids.iter().map(|&c| (c, 0)).collect();
+    let relayer_nonces = victim_nonces.clone();
+    Ok(SeveranceContext {
+        victim_eoa: victim,
+        sponsor_eoa: Some("0x2222222222222222222222222222222222222222".into()),
+        victim_nonces,
+        relayer_nonces,
+        active_chain_ids,
+        max_priority_fee_wei: 1_000_000_000,
+        max_fee_wei: 2_000_000_000,
+    })
 }
 
 fn main() -> ExitCode {
@@ -121,7 +182,11 @@ fn main() -> ExitCode {
                     if graph_ok && bmc_ok {
                         println!("[PASS] Dual-Cut holds with full coverage and Z3 proved SafeUpToBound.");
                         ExitCode::SUCCESS
-                    } else if report.graph_report.verdict == DualCutVerdict::NoCoverage && bmc_ok {
+                    } else if (report.graph_report.verdict == DualCutVerdict::NoCoverage
+                        || report.bmc_verdict == BmcVerdict::NoCoverage)
+                        && !matches!(report.bmc_verdict, BmcVerdict::WitnessFound(_))
+                        && report.graph_report.verdict != DualCutVerdict::Violated
+                    {
                         println!("[WARN] Incomplete artifact coverage (NoCoverage).");
                         ExitCode::from(2)
                     } else {
@@ -287,7 +352,11 @@ fn main() -> ExitCode {
                     );
                     if graph_ok && bmc_ok {
                         ExitCode::SUCCESS
-                    } else if (out.formal_verification.graph_report.verdict == DualCutVerdict::NoCoverage || out.formal_verification.bmc_verdict == BmcVerdict::NoCoverage) && !matches!(out.formal_verification.bmc_verdict, BmcVerdict::WitnessFound(_)) && out.formal_verification.graph_report.verdict != DualCutVerdict::Violated {
+                    } else if (out.formal_verification.graph_report.verdict == DualCutVerdict::NoCoverage
+                        || out.formal_verification.bmc_verdict == BmcVerdict::NoCoverage)
+                        && !matches!(out.formal_verification.bmc_verdict, BmcVerdict::WitnessFound(_))
+                        && out.formal_verification.graph_report.verdict != DualCutVerdict::Violated
+                    {
                         ExitCode::from(2)
                     } else {
                         ExitCode::from(1)
@@ -295,6 +364,159 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("[ERROR] Verification failed closed: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Sever {
+            workflow,
+            context,
+            victim,
+            chains,
+        } => {
+            let bundle = match load_bundle(&workflow) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let ctx: SeveranceContext = match context {
+                Some(path) => match fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))
+                    .and_then(|s| serde_json::from_str(&s).map_err(|e| format!("invalid context JSON: {e}")))
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[ERROR] {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => match default_severance_context(victim, &chains) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[ERROR] {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+            };
+
+            match verify_workflow_end_to_end(
+                &bundle.graph,
+                &bundle.sink_artifacts,
+                &bundle.candidate_actions,
+                &bundle.bmc_policy,
+            ) {
+                Ok(report) => match report.bmc_verdict {
+                    BmcVerdict::WitnessFound(w) => {
+                        match synthesize_and_verify_severance(
+                            &w.severance_plan,
+                            &bundle.candidate_actions,
+                            &bundle.bmc_policy,
+                            &ctx,
+                        ) {
+                            Ok(sev) => {
+                                println!("{}", serde_json::to_string_pretty(&sev).unwrap());
+                                if sev.post_severance_z3_safe {
+                                    println!("[PASS] Emitted {} canonical severance tx(s); post-severance Z3 UNSAT.", sev.transactions.len());
+                                    ExitCode::SUCCESS
+                                } else {
+                                    println!("[FAIL] Residual attack path remains after severance.");
+                                    ExitCode::from(1)
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[ERROR] Severance synthesis failed: {e}");
+                                ExitCode::from(2)
+                            }
+                        }
+                    }
+                    BmcVerdict::SafeUpToBound { .. } => {
+                        println!("[PASS] Workflow already SafeUpToBound; no severance required.");
+                        ExitCode::SUCCESS
+                    }
+                    BmcVerdict::NoCoverage => {
+                        eprintln!("[WARN] Cannot synthesize severance: Z3 BMC reported NoCoverage.");
+                        ExitCode::from(2)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[ERROR] Verification failed closed: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::ProbePolicy {
+            oracle,
+            max_eth_wei,
+            max_queries,
+            out_fixtures,
+        } => {
+            let boxed: Box<dyn PolicyOracle> = match oracle.as_str() {
+                "flawed-transfer-only" => Box::new(FlawedTransferOnlyEngine { max_eth_wei }),
+                "naive-legacy" => Box::new(DecoderPolicyOracle(NaiveLegacyPolicyDecoder)),
+                other => {
+                    eprintln!("[ERROR] Unknown oracle '{other}'. Use 'flawed-transfer-only' or 'naive-legacy'.");
+                    return ExitCode::from(2);
+                }
+            };
+
+            match learn_and_probe_oracle(boxed.as_ref(), max_eth_wei, max_queries) {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if let Some(path) = out_fixtures {
+                        if let Some(parent) = path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        if let Err(e) = fs::write(&path, serde_json::to_string_pretty(&report.confirmed_bypasses).unwrap()) {
+                            eprintln!("[ERROR] Failed to write fixtures {}: {e}", path.display());
+                            return ExitCode::from(2);
+                        }
+                        println!("[OK] Exported {} revm-confirmed bypasses to {}", report.confirmed_bypasses.len(), path.display());
+                    }
+                    if report.confirmed_bypasses.is_empty() {
+                        println!("[PASS] Zero revm-confirmed policy bypasses found.");
+                        ExitCode::SUCCESS
+                    } else {
+                        println!("[FAIL] Found {} revm-confirmed bypasses in {} ({} CEGIS queries).", report.confirmed_bypasses.len(), report.oracle_name, report.queries_issued);
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] CEGIS probe failed: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::ProbeErc7730 { descriptor } => {
+            let raw = match fs::read_to_string(&descriptor) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[ERROR] Failed to read descriptor {}: {e}", descriptor.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let desc: Erc7730Descriptor = match serde_json::from_str(&raw) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[ERROR] Invalid ERC-7730 descriptor JSON: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match find_erc7730_rendering_collision(&desc) {
+                Ok(Some(witness)) => {
+                    println!("{}", serde_json::to_string_pretty(&witness).unwrap());
+                    println!("[FAIL] Confirmed ERC-7730 rendering collision with distinct revm state effects.");
+                    ExitCode::from(1)
+                }
+                Ok(None) => {
+                    println!("[PASS] No ERC-7730 rendering collision found.");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] ERC-7730 probe failed: {e}");
                     ExitCode::from(2)
                 }
             }
