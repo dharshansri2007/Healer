@@ -1888,6 +1888,7 @@ dependencies = [
 name = "healer-probe"
 version = "0.1.0"
 dependencies = [
+ "healer-graph",
  "healer-ir",
  "healer-prover",
  "hex",

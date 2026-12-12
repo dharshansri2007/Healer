@@ -10,6 +10,7 @@ use healer_ml::{
 use healer_probe::{
     cegis::{learn_and_probe_oracle, DecoderPolicyOracle, FlawedTransferOnlyEngine, PolicyOracle, SubprocessPolicyOracle},
     erc7730::{find_erc7730_rendering_collision, Erc7730Descriptor},
+    http_oracle::{HttpOracleMode, HttpPolicyOracle},
 };
 use healer_prover::{
     bmc::{verify_workflow_end_to_end, BmcPolicy, BmcVerdict, CandidateAction, FullVerificationReport},
@@ -99,7 +100,15 @@ enum Commands {
         #[arg(long)]
         cmd: Option<String>,
 
-        /// Per-query timeout in milliseconds for --cmd (fail-closed deny on timeout)
+        /// Local JSON-RPC signer endpoint (e.g. http://127.0.0.1:8550 for Clef/Web3Signer)
+        #[arg(long)]
+        rpc_url: Option<String>,
+
+        /// Local OPA / Policy-as-Code HTTP endpoint (e.g. http://127.0.0.1:8181/v1/data/signing/allow)
+        #[arg(long)]
+        opa_url: Option<String>,
+
+        /// Per-query timeout in milliseconds for --cmd / --rpc-url / --opa-url (fail-closed)
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
 
@@ -457,12 +466,24 @@ fn main() -> ExitCode {
         Commands::ProbePolicy {
             oracle,
             cmd,
+            rpc_url,
+            opa_url,
             timeout_ms,
             max_eth_wei,
             max_queries,
             out_fixtures,
         } => {
-            let boxed: Box<dyn PolicyOracle> = if let Some(command) = cmd {
+            let boxed: Box<dyn PolicyOracle> = if let Some(url) = rpc_url {
+                match HttpPolicyOracle::new(&url, HttpOracleMode::JsonRpcSignTx, timeout_ms) {
+                    Ok(o) => Box::new(o),
+                    Err(e) => { eprintln!("[ERROR] {e}"); return ExitCode::from(2); }
+                }
+            } else if let Some(url) = opa_url {
+                match HttpPolicyOracle::new(&url, HttpOracleMode::OpaJson, timeout_ms) {
+                    Ok(o) => Box::new(o),
+                    Err(e) => { eprintln!("[ERROR] {e}"); return ExitCode::from(2); }
+                }
+            } else if let Some(command) = cmd {
                 Box::new(SubprocessPolicyOracle::new(command, timeout_ms))
             } else {
                 match oracle.as_str() {

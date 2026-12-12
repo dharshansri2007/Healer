@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+healer-graph = { version = "0.1.0", path = "../healer-graph" }
 healer-ir = { version = "0.1.0", path = "../healer-ir" }
 healer-prover = { version = "0.1.0", path = "../healer-prover" }
 hex = "0.4.3"

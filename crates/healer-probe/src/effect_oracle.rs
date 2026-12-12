@@ -202,6 +202,7 @@ pub fn execute_effect_oracle(raw: &[u8]) -> Result<EffectDiff, OracleError> {
     let initial_nonce = tx_env.nonce;
     let initial_balance = U256::from(100_000_000_000_000_000_000u128); // 100 ETH
     let is_create = matches!(tx_env.kind, TxKind::Create);
+    let eff_gas_price: u128 = tx_env.gas_priority_fee.unwrap_or(tx_env.gas_price).min(tx_env.gas_price);
 
     // Extract candidate spender from calldata (bytes 4..36) to inspect ERC-20 storage slot after execution
     let candidate_spender: Option<U256> = if tx_env.data.len() >= 36
@@ -250,7 +251,7 @@ pub fn execute_effect_oracle(raw: &[u8]) -> Result<EffectDiff, OracleError> {
     let after_bal = victim_acc.map(|a| a.info.balance).unwrap_or(initial_balance);
 
     // Subtract gas cost to isolate value/drain outflow
-    let gas_cost = U256::from(gas_used) * U256::from(2_000_000_000u64);
+    let gas_cost = U256::from(gas_used) * U256::from(eff_gas_price);
     let total_drop = initial_balance.saturating_sub(after_bal);
     let eth_drained_wei = total_drop.saturating_sub(gas_cost).try_into().unwrap_or(u128::MAX);
 
