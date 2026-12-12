@@ -1,0 +1,7 @@
+{
+  "name": "haskell-cutcheck",
+  "language": "haskell",
+  "description": "Pure functional Haskell N-version independent cross-checker for workflow cut breaches",
+  "command": "./haskell_cutcheck",
+  "timeout_ms": 5000
+}

@@ -1,1 +1,5 @@
 audit_bundle.txt
+
+plugins/**/*.o
+plugins/**/*.ali
+plugins/**/*.hi

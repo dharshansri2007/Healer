@@ -1,0 +1,7 @@
+{
+  "name": "elixir-race-sim",
+  "language": "elixir-beam",
+  "description": "BEAM actor concurrency simulator racing attacker EIP-7702 relayers against defender nonce burns",
+  "command": "elixir elixir_race_sim.exs",
+  "timeout_ms": 5000
+}

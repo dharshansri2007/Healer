@@ -1,0 +1,7 @@
+{
+  "name": "spark-bounds",
+  "language": "ada-spark",
+  "description": "Ada/SPARK contract-proven overflow-free EIP-7702 nonce-burn gas & tuple bounds",
+  "command": "./spark_bounds",
+  "timeout_ms": 5000
+}
