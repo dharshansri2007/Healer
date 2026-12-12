@@ -1,10 +1,31 @@
-# HEALER Project Handoff State
-- **Project:** HEALER (Formal Verification, Input Provenance & Severance of Authority-Minting Workflows)
-- **Completed & Verified (v4 — 25/25 workspace tests passing across 6 crates, 0 warnings):**
-  - Layer 1 (`healer-keygate`): Capped BSGS P-384 interval DLP (`MAX_SAFE_BOUND`, 144 B/entry `hashbrown` budget, reusable `BabyTable`) + fail-closed PKCS#11 HSM bijection (`CKA_LOCAL` default true, `CKA_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`, `CKA_EC_PARAMS` P-384 OID check, strict minimal DER/raw `CKA_EC_POINT` on-curve check, mandatory `dlp_scanned_keys` coverage, env/stdin PIN with `zeroize`).
-  - Layer 2 (`healer-ir`): Parameterized capabilities (`EvmCap`, `PkiCap`, `CloudCap`), true GLB `meet` + canonicalized `CapSet` antisymmetry, fixpoint `resolve_implications` over `KeyBinding`, `Opaque` top element, domain-matched/zero-address/defender-controlled `revocation_is_sound_against`, and `DecodedPayload` refinement Three-View verification.
-  - Layer 3 (`healer-graph`): Fail-closed topology validation (`EmptyThreatModel`, `UnboundedPolicyCeiling`, `AliasCollision`, `CompromisedPep`, `CompromisedSanitizer`), two-tier PEP (`unvalidated_payload_bypasses` vs `content_validating_peps`), mutually recursive store/RPC/oracle/sink taint, per-class `sink_artifact_classes` coverage, and verdict-enforced persistence/revocation + key bindings.
-  - Layer 4 (`healer-prover`): Canonical binary RLP & typed EVM (`0x02`, `0x04`, `0x05`) decoder (`StrictEvmTxDecoder` vs `NaiveLegacyPolicyDecoder`) + Z3 (`0.25.0`) Bounded Model Checker (`synthesize_attack_witness`) with nonce uniqueness, cumulative spend budgets, and deterministic severance planning.
-  - Unified CLI & Corpus (`healer-cli` + `fixtures/`): `verify`, `diff-tx`, `fuzz-rlp` (with JSONL dataset export), `train-triage`, `triage`, plus 3 real-world incident fixtures (`01_eip7702_wildcard_sweeper`, `02_bybit_safe_ui_parser_differential`, `03_kms_cross_domain_escalation`).
-  - Layer 6 (`healer-ml` + `models/triage_weights.json`): Strictly non-decisional pure-Rust L2-regularized logistic risk scorer + citation-grounded incident brief generator (never alters formal verdicts).
-- **Next Planned Layer:** Layer 5 (`healer-sever`) — Unsigned canonical binary EIP-7702 clear-to-zero-address (`0x04`/`0x05`) and EIP-1559 nonce-sweep (`0x02`) transaction emitter with round-trip decoder + Z3 proof of clearance.
+# HEALER v6.0 — Formal Verification, Active Policy Probing & Atomic Severance
+
+## Workspace Architecture (8 Crates)
+| Crate | Layer | Role |
+| :--- | :--- | :--- |
+| `healer-keygate` | Layer 1 | Fail-closed ASN.1/BER key-import scanner & EC point validation |
+| `healer-ir` | Layer 2 | Authority lattice (`AuthLattice`), persistence/revocation IR & Three-View refinement |
+| `healer-graph` | Layer 3 | Dual-Cut Datalog workflow verifier with per-class artifact coverage & sanitizer authority checks |
+| `healer-prover` | Layer 4 | Canonical RLP/EIP-7702 strict decoder (`0x02`/`0x04`/`0x05`) + Z3 bounded model checker |
+| `healer-sever` | Layer 5 | Canonical unsigned severance synthesizer (`0x04` atomic multi-tuple nonce-window burn, `0x02` sweeps, ERC-20 revokes) + `revm` Pectra state-diff proof + Z3 post-severance UNSAT |
+| `healer-ml` | Layer 6 | Non-decisional triage sidecar (never overrides formal violations or `NoCoverage`) |
+| `healer-probe` | Probe | Shared `revm` Pectra effect oracle, Z3 CEGIS black-box policy learner (in-process, `--cmd` subprocess, loopback `--rpc-url` / `--opa-url`), PEP-stripping workflow bridge, and W1 ERC-7730 wallet display collision finder |
+| `healer-cli` | CLI | Unified binary: `verify`, `diff-tx`, `fuzz-rlp`, `train-triage`, `triage`, `sever`, `probe-policy`, `probe-erc7730` |
+
+## Verified Empirical Results
+- **Workspace Tests:** 38/38 passing in `--release`, 0 warnings.
+- **W2 Atomic EIP-7702 Nonce-Window Burn (`revm` SpecId::PRAGUE):**
+  - Confirmed $\text{Gas}(N) = 16{,}800 + 20{,}000 \cdot N$ (`36,800` gas for 1 tuple; `1,016,800` gas for 50 tuples; `2,016,800` gas for 100 tuples) with 100% invalidation of pre-signed attacker windows.
+- **Bet 1 CEGIS Live OPA Target (`harnesses/transfers_only.rego`):**
+  - Converged in 32 queries against live OPA (`127.0.0.1:8181`) and synthesized 8 `revm`-confirmed bypasses (`0x04` SetCode delegation, dirty-padded ERC-20 `approve`, `0x02` `CREATE`).
+- **W1 ERC-7730 Display Collisions (`fixtures/erc7730_hidden_amount.json`):**
+  - Synthesized concrete `(safe_tx, malicious_tx)` pairs with identical rendered screens and `revm`-confirmed allowance divergence (`null` vs `u128::MAX`).
+
+## Quick Reproduction
+```bash
+cargo test --release --workspace
+cargo build --release --package healer-cli
+BIN=/tmp/cargo-target/release/healer-cli
+$BIN verify --workflow fixtures/01_eip7702_wildcard_sweeper.json
+$BIN sever --workflow fixtures/01_eip7702_wildcard_sweeper.json --chains 1,10$BIN probe-policy --cmd "python3 harnesses/mock_external_policy.py"
+$BIN probe-erc7730 --descriptor fixtures/erc7730_hidden_amount.json
