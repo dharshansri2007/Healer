@@ -120,7 +120,7 @@ pub fn ingest_account_from_rpc(
             let cap_chain_id = if assume_wildcard {
                 Value::Null
             } else {
-                json!(chain_id)
+                json!(chain_id.to_string())
             };
 
             let authority = json!({
@@ -273,7 +273,7 @@ mod tests {
                 } else if req.contains("eth_getTransactionCount") {
                     "\"0x2a\""
                 } else {
-                    "\"0xef0100dededededededededededededededededede\""
+                    "\"0xef0100dededededededededededededededededededede\""
                 };
                 let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{result}}}");
                 let resp = format!(
