@@ -1,0 +1,7 @@
+{
+  "name": "cusum-drift",
+  "language": "python3",
+  "description": "Page's CUSUM sequential change-point detector for 0x04 / wildcard nonce-spray bursts",
+  "command": "python3 cusum_drift.py",
+  "timeout_ms": 5000
+}

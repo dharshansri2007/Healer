@@ -17,6 +17,8 @@ use healer_prover::{
     evm_codec::{NaiveLegacyPolicyDecoder, StrictEvmTxDecoder},
 };
 use healer_sever::synth::{synthesize_and_verify_severance, SeveranceContext};
+#[cfg(feature = "plugins")]
+use healer_plugins::{protocol::PluginRequest, PluginRegistry};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode};
 
@@ -126,6 +128,50 @@ enum Commands {
     ProbeErc7730 {
         #[arg(long)]
         descriptor: PathBuf,
+    },
+    /// Manage and execute opt-in diagnostic plugins (Rust built-ins + polyglot stdio plugins)
+    #[cfg(feature = "plugins")]
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommands,
+    },
+}
+
+#[cfg(feature = "plugins")]
+#[derive(Subcommand)]
+enum PluginCommands {
+    /// List all available native Rust and external polyglot plugins
+    List {
+        #[arg(long, default_value = "plugins")]
+        plugins_dir: PathBuf,
+    },
+    /// Run one or more plugins (or an ad-hoc --exec command) without altering formal verdicts
+    Run {
+        /// Comma-separated plugin names (or "all")
+        #[arg(long, default_value = "all")]
+        names: String,
+
+        #[arg(long, default_value = "plugins")]
+        plugins_dir: PathBuf,
+
+        /// Optional workflow bundle JSON
+        #[arg(long)]
+        workflow: Option<PathBuf>,
+
+        /// Optional raw EVM transaction hex
+        #[arg(long)]
+        tx_hex: Option<String>,
+
+        /// Optional JSONL trace path (e.g. fuzz-rlp dataset)
+        #[arg(long)]
+        trace: Option<PathBuf>,
+
+        /// Optional ad-hoc external command speaking HEALER JSON-over-stdio protocol
+        #[arg(long)]
+        exec: Option<String>,
+
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
     },
 }
 
@@ -556,5 +602,69 @@ fn main() -> ExitCode {
                 }
             }
         }
+        #[cfg(feature = "plugins")]
+        Commands::Plugin { action } => match action {
+            PluginCommands::List { plugins_dir } => {
+                let reg = PluginRegistry::load_default(&plugins_dir);
+                println!("{}", serde_json::to_string_pretty(&reg.list()).unwrap());
+                ExitCode::SUCCESS
+            }
+            PluginCommands::Run {
+                names,
+                plugins_dir,
+                workflow,
+                tx_hex,
+                trace,
+                exec,
+                timeout_ms,
+            } => {
+                let mut req = PluginRequest::empty();
+                if let Some(wf_path) = workflow {
+                    match load_bundle(&wf_path) {
+                        Ok(b) => {
+                            req.workflow_name = Some(b.name);
+                            req.graph = Some(b.graph);
+                            req.candidate_actions = b.candidate_actions;
+                        }
+                        Err(e) => {
+                            eprintln!("[ERROR] {e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                req.raw_tx_hex = tx_hex;
+                req.trace_jsonl_path = trace.map(|p| p.to_string_lossy().to_string());
+
+                if let Some(cmd) = exec {
+                    match PluginRegistry::run_adhoc(&cmd, timeout_ms, &req) {
+                        Ok(f) => {
+                            println!("{}", serde_json::to_string_pretty(&f).unwrap());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("[ERROR] External plugin failed: {e}");
+                            ExitCode::from(2)
+                        }
+                    }
+                } else {
+                    let reg = PluginRegistry::load_default(&plugins_dir);
+                    let selected: Vec<String> = names
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    match reg.run_selected(&selected, &req) {
+                        Ok(findings) => {
+                            println!("{}", serde_json::to_string_pretty(&findings).unwrap());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("[ERROR] Plugin run failed: {e}");
+                            ExitCode::from(2)
+                        }
+                    }
+                }
+            }
+        },
     }
 }

@@ -3,11 +3,16 @@ name = "healer-cli"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["plugins"]
+plugins = ["dep:healer-plugins"]
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 healer-graph = { version = "0.1.0", path = "../healer-graph" }
 healer-ir = { version = "0.1.0", path = "../healer-ir" }
 healer-ml = { version = "0.1.0", path = "../healer-ml" }
+healer-plugins = { version = "0.1.0", path = "../healer-plugins", optional = true }
 healer-probe = { version = "0.1.0", path = "../healer-probe" }
 healer-prover = { version = "0.1.0", path = "../healer-prover" }
 healer-sever = { version = "0.1.0", path = "../healer-sever" }

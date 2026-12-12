@@ -1830,6 +1830,7 @@ dependencies = [
  "healer-graph",
  "healer-ir",
  "healer-ml",
+ "healer-plugins",
  "healer-probe",
  "healer-prover",
  "healer-sever",
@@ -1882,6 +1883,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "healer-plugins"
+version = "0.1.0"
+dependencies = [
+ "healer-graph",
+ "healer-ir",
+ "healer-prover",
+ "hex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
