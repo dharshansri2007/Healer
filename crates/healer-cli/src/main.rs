@@ -1,3 +1,4 @@
+mod ingest;
 #[cfg(feature = "tui")]
 mod tui;
 mod fuzzer;
@@ -125,6 +126,28 @@ enum Commands {
         /// Optional JSON path to export confirmed bypass witnesses as concrete fixtures
         #[arg(long)]
         out_fixtures: Option<PathBuf>,
+    },
+    /// Ingest a live EVM account via JSON-RPC (eth_chainId, eth_getCode, eth_getTransactionCount) and emit a WorkflowBundle
+    Ingest {
+        /// EVM JSON-RPC endpoint (e.g. https://ethereum-rpc.publicnode.com or http://127.0.0.1:8545)
+        #[arg(long)]
+        rpc: String,
+
+        /// Target EOA or contract address (0x...)
+        #[arg(long)]
+        address: String,
+
+        /// Output path for the generated WorkflowBundle JSON (optional)
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Number of consecutive pending nonces to include in the burn window if delegated
+        #[arg(long, default_value_t = 3)]
+        pending_window: u64,
+
+        /// Treat detected EIP-7702 delegation as cross-chain wildcard (chain_id=0) for conservative analysis
+        #[arg(long, default_value_t = false)]
+        assume_wildcard: bool,
     },
     /// Audit real ERC-7730 v2 descriptor files or an entire registry directory for hidden/excluded high-impact parameters
     ScanErc7730 {
@@ -587,6 +610,40 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("[ERROR] CEGIS probe failed: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::Ingest {
+            rpc,
+            address,
+            out,
+            pending_window,
+            assume_wildcard,
+        } => {
+            match ingest::ingest_account_from_rpc(&rpc, &address, pending_window, assume_wildcard) {
+                Ok((mut report, bundle_json)) => {
+                    // Schema-check generated bundle against WorkflowBundle before writing
+                    if let Err(e) = serde_json::from_value::<WorkflowBundle>(bundle_json.clone()) {
+                        eprintln!("[ERROR] Generated bundle failed WorkflowBundle schema check: {e}");
+                        return ExitCode::from(2);
+                    }
+                    if let Some(ref out_path) = out {
+                        if let Err(e) = fs::write(out_path, serde_json::to_string_pretty(&bundle_json).unwrap()) {
+                            eprintln!("[ERROR] Failed writing bundle to {}: {e}", out_path.display());
+                            return ExitCode::from(2);
+                        }
+                        report.bundle_out_path = Some(out_path.to_string_lossy().to_string());
+                    }
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if report.delegate_address.is_some() {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] Live RPC ingest failed: {e}");
                     ExitCode::from(2)
                 }
             }
