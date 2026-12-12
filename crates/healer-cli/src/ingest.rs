@@ -113,9 +113,9 @@ pub fn ingest_account_from_rpc(
             let window_len = pending_window.max(1);
             let pending_nonces: Vec<u64> = (nonce..nonce.saturating_add(window_len)).collect();
             let replay_scope = if assume_wildcard {
-                "CrossDomainWildcard"
+                json!("CrossDomainWildcard")
             } else {
-                "SingleDomain"
+                json!({ "Scoped": chain_id.to_string() })
             };
             let cap_chain_id = if assume_wildcard {
                 Value::Null
