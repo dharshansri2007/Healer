@@ -1,0 +1,7 @@
+{
+  "name": "fstar-revocation",
+  "language": "fstar",
+  "description": "F* dependent refinement-type verifier for EIP-7702 delegation clearance & nonce-burn soundness",
+  "command": "python3 fstar_revocation.py",
+  "timeout_ms": 15000
+}

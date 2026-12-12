@@ -12,7 +12,7 @@ fn runs_all_five_initial_plugins_rust_and_python_polyglot_together() {
     let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
     let reg = PluginRegistry::load_default(&plugins_dir);
     let list = reg.list();
-    assert_eq!(list.len(), 8, "expected 4 Rust + Python + Ada/SPARK + Haskell + Elixir plugins");
+    assert_eq!(list.len(), 9, "expected 4 Rust + Python + Ada/SPARK + Haskell + Elixir + F* plugins");
 
     let mut req = PluginRequest::empty();
     req.workflow_name = Some("eip7702_test".into());
@@ -49,7 +49,7 @@ fn runs_all_five_initial_plugins_rust_and_python_polyglot_together() {
     }];
 
     let findings = reg.run_selected(&["all".into()], &req).unwrap();
-    assert_eq!(findings.len(), 8);
+    assert_eq!(findings.len(), 9);
     assert!(findings.iter().all(|f| f.advisory_only));
     assert!(findings.iter().any(|f| f.plugin_name == "sheaf-gluing" && f.score > 0.0));
     assert!(findings.iter().any(|f| f.plugin_name == "authority-r0" && f.severity == "critical"));
@@ -59,4 +59,5 @@ fn runs_all_five_initial_plugins_rust_and_python_polyglot_together() {
     assert!(findings.iter().any(|f| f.plugin_name == "spark-bounds" && f.language == "ada-spark"));
     assert!(findings.iter().any(|f| f.plugin_name == "haskell-cutcheck" && f.language == "haskell"));
     assert!(findings.iter().any(|f| f.plugin_name == "elixir-race-sim" && f.language == "elixir-beam"));
+    assert!(findings.iter().any(|f| f.plugin_name == "fstar-revocation" && f.language == "fstar"));
 }
