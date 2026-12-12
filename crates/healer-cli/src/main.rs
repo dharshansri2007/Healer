@@ -126,6 +126,15 @@ enum Commands {
         #[arg(long)]
         out_fixtures: Option<PathBuf>,
     },
+    /// Audit real ERC-7730 v2 descriptor files or an entire registry directory for hidden/excluded high-impact parameters
+    ScanErc7730 {
+        /// Path to a calldata-*.json descriptor or registry directory
+        #[arg(long)]
+        path: PathBuf,
+        /// Limit printed findings in JSON output (0 = all)
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
     /// Search an ERC-7730 wallet display descriptor for Z3 + revm rendering collisions
     ProbeErc7730 {
         #[arg(long)]
@@ -578,6 +587,22 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("[ERROR] CEGIS probe failed: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Commands::ScanErc7730 { path, limit } => {
+            match healer_probe::erc7730_v2::scan_erc7730_v2_path(&path) {
+                Ok(mut report) => {
+                    let has_findings = report.total_findings > 0;
+                    if limit > 0 && report.findings.len() > limit {
+                        report.findings.truncate(limit);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if has_findings { ExitCode::from(1) } else { ExitCode::SUCCESS }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] ERC-7730 v2 scan failed: {e}");
                     ExitCode::from(2)
                 }
             }
