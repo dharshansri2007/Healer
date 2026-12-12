@@ -27,10 +27,10 @@ let () =
   let has_persistent = contains "\"persistence\":\"PersistentState\"" compact in
   let has_clear = contains "\"is_clear_delegation\":true" compact in
   (* Execute the mathematically verified, F*-extracted functions directly *)
-  let st = RevocationSpec.evaluate_workflow_state has_persistent has_clear in
-  let severed = RevocationSpec.is_severed st in
-  let post_clear = RevocationSpec.apply_clear_0x04 st in
-  let clear_proved = RevocationSpec.is_severed post_clear in
+  let st = Custard.revocationSpec_evaluate_workflow_state has_persistent has_clear in
+  let severed = Custard.revocationSpec_is_severed st in
+  let post_clear = Custard.revocationSpec_apply_clear_0x04 st in
+  let clear_proved = Custard.revocationSpec_is_severed post_clear in
   let (severity, score, summary) =
     if severed then
       ("info", 0.0, "F*-extracted native binary verified state satisfies is_severed = true.")

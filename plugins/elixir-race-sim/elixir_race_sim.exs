@@ -105,7 +105,7 @@ case MiniJson.parse(raw) do
       |> max(if(risky == [], do: 0, else: 1))
 
     if risky == [] do
-      IO.puts(~s({"plugin_name":"elixir-race-sim","language":"elixir-beam","advisory_only":true,"severity":"info","score":0.0,"summary":"No persistent/wildcard EIP-7702 nonce-window race surface in parsed AST.","details":{"window_size":0,"trials":0}}))
+      IO.puts(~s|{"plugin_name":"elixir-race-sim","language":"elixir-beam","advisory_only":true,"severity":"info","score":0.0,"summary":"No persistent/wildcard EIP-7702 nonce-window race surface in parsed AST.","details":{"window_size":0,"trials":0}}|)
     else
       trials = 50
       base_fee = 20.0
@@ -142,5 +142,5 @@ case MiniJson.parse(raw) do
     end
 
   {:error, reason} ->
-    IO.puts(~s({"plugin_name":"elixir-race-sim","language":"elixir-beam","advisory_only":true,"severity":"high","score":1.0,"summary":"Elixir JSON parser rejected malformed PluginRequest (#{reason}).","details":{"parse_error":true}}))
+    IO.puts(~s|{"plugin_name":"elixir-race-sim","language":"elixir-beam","advisory_only":true,"severity":"high","score":1.0,"summary":"Elixir JSON parser rejected malformed PluginRequest (#{reason}).","details":{"parse_error":true}}|)
 end
